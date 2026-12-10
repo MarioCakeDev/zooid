@@ -12,6 +12,7 @@ export type ErrorCode =
   | 'permission_denied'
   | 'media_failed'
   | 'session_wedge'
+  | 'attachment_failed'
   | 'internal'
 
 /**

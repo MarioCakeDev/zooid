@@ -1,7 +1,7 @@
 import { createServer, createConnection, type Server, type Socket } from 'node:net'
 import { unlink } from 'node:fs/promises'
 import type { SpawnRegistry } from './spawn-registry.js'
-import type { CompleteTaskInput, StartTasksInput, HandoffInput } from '@zooid/core'
+import type { CompleteTaskInput, StartTasksInput, HandoffInput, SendAttachmentInput } from '@zooid/core'
 import { agentSocketPath } from './socket-paths.js'
 
 export interface DaemonRequest {
@@ -15,6 +15,7 @@ export interface DaemonRequest {
     | 'getRoomInfo'
     | 'getRooms'
     | 'sendMessage'
+    | 'sendAttachment'
     | 'startTasks'
     | 'completeTask'
     | 'describeRole'
@@ -165,7 +166,21 @@ async function handleLine(
       result = await binding.provider.getRecentThreads(channelId, req.params)
     } else if (req.method === 'getThreadHistory') {
       const threadId = String(req.params.threadId ?? '')
-      result = await binding.provider.getThreadHistory(channelId, threadId, req.params)
+      // An explicit room replaces the ambient one, but only after the
+      // caller's own bindings vouch for it, and before any transport read
+      // ([[ZOD084]]). Membership is the only application-level gate.
+      const room = typeof req.params.room === 'string' && req.params.room ? req.params.room : undefined
+      const target = room === undefined ? channelId : binding.provider.resolveRoom?.(room)
+      if (target === undefined) {
+        socket.write(
+          JSON.stringify({
+            ok: false,
+            error: `not_in_room: this agent is not a member of ${room}`,
+          } satisfies DaemonError) + '\n',
+        )
+        return
+      }
+      result = await binding.provider.getThreadHistory(target, threadId, req.params)
     } else if (req.method === 'getChannelMembers') {
       result = await binding.provider.getChannelMembers(channelId)
     } else if (req.method === 'getRoomInfo') {
@@ -176,6 +191,23 @@ async function handleLine(
       result = await binding.provider.sendMessage(
         req.params as unknown as Parameters<typeof binding.provider.sendMessage>[0],
       )
+    } else if (req.method === 'sendAttachment') {
+      if (!binding.provider.sendAttachment) {
+        socket.write(
+          JSON.stringify({
+            ok: false,
+            error: 'attachment_unsupported: this transport cannot send attachments',
+          } satisfies DaemonError) + '\n',
+        )
+        return
+      }
+      // Scope comes from the binding; a room / thread_id in params is ignored.
+      const { path, name, caption } = req.params as unknown as SendAttachmentInput
+      result = await binding.provider.sendAttachment(channelId, binding.threadRef.threadId, {
+        path,
+        name,
+        caption,
+      })
     } else if (
       req.method === 'startTasks' ||
       req.method === 'completeTask' ||
