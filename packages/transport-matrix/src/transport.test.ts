@@ -79,6 +79,7 @@ function makeTransport(
   drain?: {
     drainQuietMs?: number
     drainMaxMs?: number
+    drainNoStreamMs?: number
     mirrorEditIntervalMs?: number
   },
   bindings: typeof baseAgents = baseAgents,
@@ -100,6 +101,7 @@ function makeTransport(
     // Throttle off by default so the interactive tests see every edit inline;
     // the fake-timer tests set 5000 explicitly to cover the production cadence.
     mirrorEditIntervalMs: drain?.mirrorEditIntervalMs ?? 0,
+    drainNoStreamMs: drain?.drainNoStreamMs,
   })
   return { transport, agents: reg, approvals, client, finishPrompt }
 }
@@ -263,6 +265,71 @@ describe('matrix transport /transactions', () => {
         content: expect.objectContaining({ body: 'Hi. How can I help?' }),
       }),
     )
+  })
+
+  const topLevelMention = () => ({
+    type: 'm.room.message',
+    event_id: '$root',
+    room_id: '!r:example.com',
+    sender: '@alice:example.com',
+    content: {
+      msgtype: 'm.text',
+      body: 'hi',
+      'm.mentions': { user_ids: ['@architect:example.com'] },
+    },
+  })
+  const turnEnds = (client: ReturnType<typeof makeTransport>['client']) =>
+    client.sendCustomEvent.mock.calls
+      .map((c) => c[0] as { eventType: string; content: Record<string, unknown> })
+      .filter((c) => c.eventType === 'dev.zooid.turn.end')
+
+  it('ends a silent turn at the no-stream bound, not the drain cap', async () => {
+    // [[ZOD076]] smoke: end_turn with no output held typing and turn.end for the
+    // full 30s cap. Nothing arrives, so the no-stream bound ends the drain.
+    const { transport, agents, client } = makeTransport({
+      drainQuietMs: 10,
+      drainNoStreamMs: 60,
+      drainMaxMs: 5_000,
+    })
+    agents.prompt.mockImplementation(async () => ({ stopReason: 'end_turn' as const }))
+    const started = Date.now()
+    await postTxn(transport.app, { events: [topLevelMention()] })
+    await vi.waitFor(() => expect(turnEnds(client)).toHaveLength(1), { timeout: 1_000 })
+    expect(Date.now() - started).toBeLessThan(1_000)
+
+    const [turnEnd] = turnEnds(client)
+    expect(turnEnd.content.produced_output).toBe(false)
+    expect(client.sendMessage).not.toHaveBeenCalled()
+    // typing.exit precedes the turn.end send ([[ZOD091]]).
+    const typingOff = client.setTyping.mock.invocationCallOrder.at(-1)!
+    expect(typingOff).toBeLessThan(client.sendCustomEvent.mock.invocationCallOrder.at(-1)!)
+  })
+
+  it('still collects a chunk that starts after prompt() resolves and a quiet gap (opencode late start)', async () => {
+    const { transport, agents, client } = makeTransport({
+      drainQuietMs: 10,
+      drainNoStreamMs: 300,
+      drainMaxMs: 5_000,
+    })
+    agents.prompt.mockImplementation(async (_name: string, p: { threadId: string }) => {
+      // Nothing during the turn; the stream starts well after prompt resolves
+      // and after several empty quiet windows.
+      setTimeout(() => {
+        agents.onEvent('architect', {
+          type: 'agent_message_chunk',
+          sessionId: 'sess-' + p.threadId,
+          content: { type: 'text', text: 'late reply' },
+        })
+      }, 100)
+      return { stopReason: 'end_turn' as const }
+    })
+    await postTxn(transport.app, { events: [topLevelMention()] })
+    await vi.waitFor(() => expect(turnEnds(client)).toHaveLength(1), { timeout: 2_000 })
+
+    expect(client.sendMessage).toHaveBeenCalledWith(
+      expect.objectContaining({ content: expect.objectContaining({ body: 'late reply' }) }),
+    )
+    expect(turnEnds(client)[0].content.produced_output).toBe(true)
   })
 
   it('uses an in-thread message event_id as the thread root when one is set', async () => {
@@ -534,6 +601,49 @@ describe('matrix transport /transactions', () => {
         content: expect.objectContaining({ approval_id: 'a1' }),
       }),
     )
+  })
+
+  it('posts the approval prompt as m.text and seeds 👍/👎 reactions', async () => {
+    const { transport, approvals, client } = makeTransport()
+    await postTxn(transport.app, {
+      events: [
+        {
+          type: 'm.room.message',
+          event_id: '$root',
+          room_id: '!r:example.com',
+          sender: '@alice:example.com',
+          content: {
+            msgtype: 'm.text',
+            body: 'hi',
+            'm.mentions': { user_ids: ['@architect:example.com'] },
+          },
+        },
+      ],
+    })
+    await settleTurn()
+    approvals.emit('registered', {
+      approvalId: 'a1',
+      sessionId: 'sess-$root',
+      toolCallId: 't1',
+      options: [{ optionId: 'allow_once', name: 'Allow', kind: 'allow_once' }],
+    })
+    await new Promise((r) => setImmediate(r))
+
+    // The prompt must survive `.m.rule.suppress_notices`: a notice would be
+    // hidden in stock Element, so the approval mirror is a real message.
+    expect(client.sendMessage).toHaveBeenCalledWith(
+      expect.objectContaining({
+        content: expect.objectContaining({
+          msgtype: 'm.text',
+          'dev.zooid.mirror': true,
+        }),
+      }),
+    )
+    // Both answers are seeded as reactions on the prompt, so one tap answers.
+    const reactions = (client.sendCustomEvent as unknown as { mock: { calls: unknown[][] } }).mock.calls
+      .map((c) => c[0] as { eventType: string; content?: { 'm.relates_to'?: { key?: string } } })
+      .filter((c) => c.eventType === 'm.reaction')
+    expect(reactions.map((c) => c.content?.['m.relates_to']?.key).sort()).toEqual(['👍', '👎'].sort())
   })
 
   it('resolves an approval when an dev.zooid.approval_response event arrives', async () => {

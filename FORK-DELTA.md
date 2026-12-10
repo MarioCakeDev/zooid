@@ -6,10 +6,13 @@
 > fork is not intended for humans, general use, or redistribution. **Do not
 > depend on this fork.**
 
-This branch (`merge/upstream-0.18.0`) merges `upstream/main` @ `55a51bd0`
-(zooid packages **0.18.0**) into our fork `main`, whose merge base was
-`d7b44534` (upstream **0.17.0**); the fork's previous merged revision was
-`a9b04665`.
+This branch (`sync/upstream-0b2637c`) merges `upstream/main` @ `0b2637c` — the
+14 commits and four PRs that landed after the previous sync point `55a51bd0`
+(zooid packages **0.18.0**, released 2026-10-14) — into our fork `main`, whose
+merge base is `d7b44534` (upstream **0.17.0**). Upstream still has no release
+newer than 0.18.0; the merged work is unreleased and its changesets are
+`zod068-send-attachment`, `thread-history-room`, `matrix-admins-invited-on-start`
+and `silent-turn-drain-bound`.
 
 Everything below is a **fork-only** difference that survives the merge. Upstream
 0.18.0's own work (per-agent `runtime:` + the new `vm` runtime,
@@ -18,7 +21,11 @@ Everything below is a **fork-only** difference that survives the merge. Upstream
 batching, the `createRoom` creator retry, the `zooid_send_message` bound-room
 alias, `describeRole` surfacing in context-mcp, the socket line-buffer cap,
 `acp-client` spawn-error/workdir handling, and the `scripts/tier-*.mjs` CI
-tiering) is upstream's and is not listed here.
+tiering) is upstream's and is not listed here. Neither is the post-0.18.0 work
+this merge brings in: `zooid_send_attachment`, `zooid_get_thread_history`'s
+optional `room`, `transports.<name>.admins` (admin invites on every start), the
+`drainNoStreamMs` silent-turn bound, the attachment-path confinement fix and the
+pinned agent-CLI image bumps.
 
 Regenerate with `git log --oneline upstream/main..HEAD`.
 
@@ -56,6 +63,16 @@ Approvals render as an actionable notice and are answered from any client:
 `approve <id>` / `deny <id>` (bare `approve`/`deny` in the approval's own thread)
 message. Option selection and the value→option mapping are validated; agents may
 not approve their own or each other's requests.
+
+The approval **prompt is a real message, not a notice**: `.m.rule.suppress_notices`
+silences `m.notice` server-side, so a notice-based prompt never reaches a stock
+Element. `sendMirrorNotice` therefore sends `dev.zooid.approval_request` mirrors
+as `m.text` (every other mirrored event stays `m.notice`), and the prompt's
+`m.reaction` events seed 👍 and 👎 so the owner can answer with one tap. This
+lived only in a hand-patched daemon chunk until 2026-12-10; it is source now
+(`transport.ts`, covered by the `posts the approval prompt as m.text and seeds
+👍/👎 reactions` test). Reaction *and* reply are still needed: a tapped reaction
+alone does not wake the agent.
 
 Modules:
 
@@ -152,12 +169,15 @@ Modules:
   `zooid_context_status` tool plus the instructions notice) is kept as well.
 - `packages/transport-matrix/src/context-provider.ts` — resolve room names and
   survive cross-room thread ids (top-level fallback on
-  `Relations must be in the same room`). `resolveRoom` now tries upstream's local
-  (homeserver-free) `resolveBoundRoom` match first — canonical room id, the
+  `Relations must be in the same room`). Upstream's public, synchronous
+  `resolveRoom` (homeserver-free `resolveBoundRoom`: canonical room id, the
   `configuredAlias` a bootstrap rewrite preserved, or the bare `#localpart` the
-  config normalizer expanded — and only then falls through to the fork's
-  directory / display-name resolution. The membership refusal lists the bound
-  rooms (`not_in_room: … Rooms this agent is in: …`), as upstream's does.
+  config normalizer expanded) is kept as-is, because `zooid_get_thread_history
+  --room` calls it. The fork's wider directory / display-name resolution for
+  deliveries lives beside it as `resolveRoomForDelivery`, which `sendMessage`
+  calls — the two contracts cannot share a name. The membership refusal lists
+  the bound rooms (`not_in_room: … Rooms this agent is in: …`), as upstream's
+  does.
 - `packages/transport-matrix/src/matrix-client.ts` — carry the homeserver body
   on send failures so callers can tell actionable errors from transient ones.
 - `packages/transport-matrix/src/transport.ts` — `resolveThreadRoot` relation-chain
@@ -213,6 +233,15 @@ that repo when the image is rebuilt:
 
 - **`inhibit_login`** — appservice registration patch.
 - **bootstrap retry** — retry daemon bootstrap on a transient failure.
+
+The two patches anchor on the *emitted* `dist` bundle and fail the image build
+when an anchor is gone; both anchors still exist after the `0b2637c` merge. No
+chunk-level hotfix is needed for the space invite any more: upstream's
+`transports.<name>.admins` path (`ensureAdminsInvited`) logs and continues on a
+failed invite, and the space/room invites in `start-daemon.ts` are
+`.catch(() => {})`, so a Synapse 429 can no longer wedge bootstrap. The
+hand-patched chunk the running container carried until 2026-12-10 is therefore
+obsolete; its approval-prompt behaviour is now in source (section 2).
 
 ## 8. Thread completion notice (opt-in)
 

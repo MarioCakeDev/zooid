@@ -6,11 +6,20 @@ import type {
   RoomInfo,
   SendMessageInput,
   SendMessageResult,
+  SendAttachmentInput,
+  SendAttachmentResult,
   Message,
   ThreadOverview,
   ThreadOverviewPage,
 } from '@zooid/core'
+import { readFile, stat } from 'node:fs/promises'
+import { basename } from 'node:path'
 import type { MatrixClient } from './matrix-client.js'
+import type { MediaClientLike } from './transport.js'
+import { INLINE_IMAGE_MIMES, MAX_DOWNLOAD_BYTES, MAX_INLINE_IMAGE_BYTES } from './media-client.js'
+import { resolveAttachmentPath } from './attachment-path.js'
+import { mimeFromFilename } from './mime.js'
+import { toErrorBody } from './event-encoders.js'
 import type { RoomBinding } from '@zooid/core'
 
 interface MatrixMessageEvent {
@@ -59,6 +68,13 @@ export interface MatrixContextProviderOpts {
    * don't exercise either method).
    */
   rooms?: RoomBinding[]
+  /** Uploads as asUserId. Absent = sendAttachment throws attachment_failed. */
+  media?: MediaClientLike
+  /**
+   * Host workdir, the prefix the agent sees it at, and whether the agent is
+   * confined to it (container runtimes). Absent = sendAttachment throws attachment_failed.
+   */
+  workspace?: { hostDir: string; agentPath: string; confined: boolean }
 }
 
 /**
@@ -371,9 +387,13 @@ export class MatrixContextProvider implements TransportContextProvider {
     )
   }
 
+  resolveRoom(selector: string): string | undefined {
+    return resolveBoundRoom(this.opts.rooms ?? [], selector)
+  }
+
   async sendMessage(input: SendMessageInput): Promise<SendMessageResult> {
     const rooms = this.opts.rooms ?? []
-    const roomId = await this.resolveRoom(input.room)
+    const roomId = await this.resolveRoomForDelivery(input.room)
     if (!roomId) {
       const bound = rooms.map((r) => r.alias).join(', ') || 'none'
       throw new Error(
@@ -430,15 +450,21 @@ export class MatrixContextProvider implements TransportContextProvider {
   }
 
   /**
-   * Resolve a caller-supplied room reference to a canonical room ID this agent
-   * is bound to. Accepts the room ID, its alias (`#review` /
-   * `#review:server`), or its display name (`review`) — the values an agent
-   * sees in `getRooms()`. Anything not bound to this agent resolves to
-   * `undefined`, preserving the membership check as the authorization gate.
-   * A directory/room-name lookup failure propagates (it is not a membership
-   * verdict), and an ambiguous display name throws rather than guessing.
+   * Fork-side resolver used for deliveries (`sendMessage`). Resolve a
+   * caller-supplied room reference to a canonical room ID this agent is bound
+   * to. Accepts the room ID, its alias (`#review` / `#review:server`), or its
+   * display name (`review`) — the values an agent sees in `getRooms()`.
+   * Anything not bound to this agent resolves to `undefined`, preserving the
+   * membership check as the authorization gate. A directory/room-name lookup
+   * failure propagates (it is not a membership verdict), and an ambiguous
+   * display name throws rather than guessing.
+   *
+   * Upstream has a public, synchronous, homeserver-free `resolveRoom` on the
+   * provider (used by `zooid_get_thread_history --room`); the fork keeps the
+   * wider directory fallback for deliveries under its own name so the two
+   * contracts do not collide.
    */
-  private async resolveRoom(input: string): Promise<string | undefined> {
+  private async resolveRoomForDelivery(input: string): Promise<string | undefined> {
     const rooms = this.opts.rooms ?? []
     // A binding rewritten by bootstrap keeps its configured alias in
     // `configuredAlias`, so try the local (homeserver-free) match first: the
@@ -517,10 +543,123 @@ export class MatrixContextProvider implements TransportContextProvider {
       return 'unknown'
     }
   }
+
+  async sendAttachment(
+    channelId: string,
+    threadId: string,
+    input: SendAttachmentInput,
+  ): Promise<SendAttachmentResult> {
+    const { client, asUserId, media, workspace } = this.opts
+    let mediaEventId: string | undefined
+    try {
+      if (!media) throw new Error('this agent has no media client')
+      if (!workspace) throw new Error('this agent has no workspace to attach from')
+
+      const hostPath = resolveAttachmentPath({ path: input.path, ...workspace })
+      let info
+      try {
+        info = await stat(hostPath)
+      } catch (err) {
+        throw new Error(`cannot read ${input.path}: ${errMessage(err)}`)
+      }
+      if (!info.isFile()) throw new Error(`not a file: ${input.path}`)
+      if (info.size > MAX_DOWNLOAD_BYTES) {
+        throw new Error(`file too large: ${info.size} > ${MAX_DOWNLOAD_BYTES}`)
+      }
+      let data: Buffer
+      try {
+        data = await readFile(hostPath)
+      } catch (err) {
+        throw new Error(`cannot read ${input.path}: ${errMessage(err)}`)
+      }
+
+      const name = input.name || basename(input.path)
+      let mimetype = mimeFromFilename(name)
+      if (mimetype === 'application/octet-stream') mimetype = mimeFromFilename(input.path)
+      const { content_uri } = await media.upload({
+        data,
+        contentType: mimetype,
+        filename: name,
+        asUserId,
+      })
+      const msgtype =
+        INLINE_IMAGE_MIMES.includes(mimetype) && data.length <= MAX_INLINE_IMAGE_BYTES
+          ? 'm.image'
+          : 'm.file'
+      const sent = await client.sendMessage({
+        roomId: channelId,
+        asUserId,
+        threadRoot: threadId,
+        content: {
+          msgtype,
+          body: name,
+          filename: name,
+          url: content_uri,
+          info: { mimetype, size: data.length },
+        },
+      })
+      mediaEventId = sent.event_id
+
+      const caption = input.caption?.trim()
+      if (caption) {
+        try {
+          await client.sendMessage({
+            roomId: channelId,
+            asUserId,
+            threadRoot: threadId,
+            content: { msgtype: 'm.notice', body: input.caption as string },
+          })
+        } catch (err) {
+          throw new Error(
+            `caption failed after attachment ${mediaEventId} was sent: ${errMessage(err)}`,
+          )
+        }
+      }
+      return { event_id: mediaEventId, mxc_uri: content_uri }
+    } catch (err) {
+      const reason = errMessage(err)
+      await this.reportAttachmentError(channelId, threadId, reason)
+      throw new Error(`attachment_failed: ${reason}`)
+    }
+  }
+
+  /** Same shape as the transport's sendMediaError: visible in the thread, never throws. */
+  private async reportAttachmentError(
+    channelId: string,
+    threadId: string,
+    reason: string,
+  ): Promise<void> {
+    const { client, asUserId, agentBots } = this.opts
+    try {
+      await client.sendCustomEvent({
+        roomId: channelId,
+        asUserId,
+        eventType: 'dev.zooid.error',
+        content: toErrorBody(
+          {
+            kind: 'error' as const,
+            agentId: agentBots.get(asUserId) ?? asUserId,
+            sessionId: null,
+            turnId: null,
+            code: 'attachment_failed',
+            message: reason,
+            transient: false,
+          },
+          threadId,
+        ),
+      })
+    } catch (e) {
+      console.warn(`[matrix:${asUserId}] dev.zooid.error send failed:`, e)
+    }
+  }
 }
 
 function missKey(roomId: string, rootId: string): string {
   return `${roomId}\u0000${rootId}`
+}
+
+function errMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err)
 }
 
 /**
