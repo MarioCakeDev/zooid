@@ -196,6 +196,14 @@ export interface ApprovalRequest {
   /** Raw structured tool input, shape varies by kind. */
   toolInput?: unknown
   /**
+   * Optional human-readable permission detail from the agent (ACP
+   * `toolCall.content` text entries). OpenCode's `permission.hook("evaluate")`
+   * plugin can put the concrete nested call (tool + profile + command) here
+   * even when the ACP source is the outer Code Mode `execute` call. Never used
+   * to allow or skip the prompt; the full script is still shown.
+   */
+  permissionMessage?: string
+  /**
    * Optional display hint that this request is a Code Mode (`execute`/`code`)
    * wrapper call. Never used to allow or skip the prompt.
    */

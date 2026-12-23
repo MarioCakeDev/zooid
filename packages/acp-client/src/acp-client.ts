@@ -1075,7 +1075,9 @@ export class AcpClient {
           kind?: string
           title?: string
           rawInput?: unknown
+          content?: unknown
         }
+        const permissionMessage = permissionMessageFromContent(tc.content)
         const threadId = [...this.lifecycle.keys()].find(
           (key) => this.sessions.get({ threadId: key, agentId })?.sessionId === params.sessionId,
         )
@@ -1098,6 +1100,7 @@ export class AcpClient {
               toolKind: tc.kind,
               toolTitle: tc.title,
               toolInput: tc.rawInput,
+              ...(permissionMessage !== undefined ? { permissionMessage } : {}),
               options: params.options.map((o) => ({
                 optionId: o.optionId,
                 name: o.name,
@@ -1139,6 +1142,29 @@ function debugLog(agentId: string, label: string, payload?: unknown): void {
   }
   if (s.length > 2000) s = s.slice(0, 2000) + '…'
   process.stderr.write(`[${agentId}] ${label} ${s}\n`)
+}
+
+/**
+ * Read human-readable text from ACP `toolCall.content` entries. Only
+ * `{ type: "content", content: { type: "text", text } }` contributes; diff
+ * and terminal entries (and non-text content blocks) are ignored.
+ */
+function permissionMessageFromContent(content: unknown): string | undefined {
+  if (!Array.isArray(content)) return undefined
+  const texts: string[] = []
+  for (const entry of content) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue
+    const item = entry as Record<string, unknown>
+    if (item.type !== 'content') continue
+    const block = item.content
+    if (!block || typeof block !== 'object' || Array.isArray(block)) continue
+    const field = block as Record<string, unknown>
+    if (field.type !== 'text' || typeof field.text !== 'string') continue
+    if (field.text.trim().length === 0) continue
+    texts.push(field.text)
+  }
+  if (texts.length === 0) return undefined
+  return texts.join('\n\n').trim()
 }
 
 function forwardStderr(stream: Readable, agentId: string): void {

@@ -2068,6 +2068,7 @@ agents.onEvent = async (name, event: AgentEvent) => {
     if (handle.toolKind !== undefined) content.tool_kind = handle.toolKind
     if (handle.toolTitle !== undefined) content.tool_title = handle.toolTitle
     if (handle.toolInput !== undefined) content.tool_input = handle.toolInput
+    if (handle.permissionMessage !== undefined) content.permission_message = handle.permissionMessage
     if (handle.codeMode) content.code_mode = true
     if (handle.gatedCalls !== undefined) content.gated_calls = handle.gatedCalls
     approvalMeta.set(handle.approvalId, {

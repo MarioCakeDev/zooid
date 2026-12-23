@@ -94,7 +94,11 @@ Modules:
   cap, plus 48 KB event-content bound so the custom approve event fits Matrix's
   64 KiB limit).
 - `packages/core/src/approval-correlator.ts` — forwards optional `codeMode` /
-  `gatedCalls` display fields to Matrix; no permission decision uses them.
+  `gatedCalls` / `permissionMessage` display fields to Matrix; no permission
+  decision uses them. `permissionMessage` comes from ACP `toolCall.content` text
+  (OpenCode's `permission.hook("evaluate")` plugin sets `event.message` from
+  MCP `metadata.input`) and is rendered prominently above the full Code Mode
+  script; absent on older OpenCode builds, where the prompt falls back to #52.
 - `packages/core/src/approval-correlator.ts` — `resolveById` / `get` and a
   `'resolved'` event so transports can drop correlation state.
 

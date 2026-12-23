@@ -60,6 +60,20 @@ describe('ApprovalCorrelator', () => {
     expect(settled).toBe('still-pending')
   })
 
+  it('forwards permissionMessage on the handle, registered event and pending list', () => {
+    const c = new ApprovalCorrelator()
+    let registered: Record<string, unknown> | undefined
+    c.on('registered', (handle) => {
+      registered = handle as unknown as Record<string, unknown>
+    })
+    const permissionMessage = 'ssh.privileged-command on oracle: id -u'
+    const handle = c.register('agent', 's-1', { ...req('tc-1'), permissionMessage })
+    expect(handle.permissionMessage).toBe(permissionMessage)
+    expect(registered?.permissionMessage).toBe(permissionMessage)
+    expect(c.get(handle.approvalId)?.permissionMessage).toBe(permissionMessage)
+    expect(c.listPending('s-1')[0]?.permissionMessage).toBe(permissionMessage)
+  })
+
   it('listPending() returns approval requests for a session for SSE replay on reconnect', () => {
     const c = new ApprovalCorrelator()
     const h = c.register('agent', 's-1', req('tc-1'))
