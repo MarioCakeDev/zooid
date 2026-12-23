@@ -278,6 +278,11 @@ function decodeWordText(text: string): string {
 function commandBase(raw: string): string | null {
   if (!raw || raw.includes('\0')) return null
   if (raw.startsWith('/')) {
+    // Require an exact canonical absolute path. Any `.`, `..`, empty segment
+    // or double slash could make the OS execute a different binary than the
+    // prefix check assumes (e.g. `/bin/../../tmp/ls`).
+    const segments = raw.split('/').slice(1)
+    if (segments.some((segment) => segment === '' || segment === '.' || segment === '..')) return null
     if (!ALLOWED_CMD_PREFIXES.some((prefix) => raw.startsWith(prefix))) return null
     const base = raw.slice(raw.lastIndexOf('/') + 1)
     return base.length > 0 ? base : null
@@ -349,6 +354,26 @@ function isVarName(name: string): boolean {
 function isEnvAssignmentToken(token: string): boolean {
   const eq = token.indexOf('=')
   return eq > 0 && isVarName(token.slice(0, eq))
+}
+
+const SAFE_ENV_ASSIGNMENT_NAMES = new Set([
+  'LANG',
+  'TZ',
+  'NO_COLOR',
+  'CLICOLOR',
+  'CLICOLOR_FORCE',
+  'FORCE_COLOR',
+])
+
+/**
+ * Leading/wrapped environment assignments are rejected unless the variable
+ * cannot alter command resolution, library loading or program startup
+ * behaviour (PATH, LD_*, BASH_ENV, ENV, IFS, SHELLOPTS, TAR_OPTIONS, GIT_*,
+ * PAGER, NODE_OPTIONS, … all fail closed).
+ */
+function isSafeEnvAssignmentName(name: string): boolean {
+  if (SAFE_ENV_ASSIGNMENT_NAMES.has(name)) return true
+  return name.startsWith('LC_') && /^LC_[A-Z0-9_]+$/.test(name)
 }
 
 function isAttachedOption(arg: string, letters: string): boolean {
@@ -451,6 +476,10 @@ function matchDeny(base: string, args: string[]): InternalResult | undefined {
   return undefined
 }
 
+function isRelativeTraversalPath(raw: string): boolean {
+  return !raw.startsWith('/') && raw.split('/').includes('..')
+}
+
 function pathsUnderProtected(args: string[]): string | undefined {
   for (const arg of args) {
     if (!arg) continue
@@ -478,8 +507,35 @@ function classifyMutation(
     candidates = nonOptionArgs(args, new Set(['-m', '--mode', '-o', '--owner', '-g', '--group']))
   }
   for (const candidate of candidates) {
+    if (isRelativeTraversalPath(candidate)) {
+      return result(
+        'L2',
+        'L2:relative-traversal',
+        `relative write target with ".." (${candidate}) cannot be safely classified`,
+      )
+    }
     if (isBlockDevicePath(candidate)) {
       return result('deny', 'deny:write-block-device', `writing directly to block device ${candidate}`)
+    }
+  }
+  if (base === 'ln') {
+    const operands = nonOptionArgs(args, new Set(['-t', '--target-directory', '-S', '--suffix', '-m', '--mode']))
+    const explicitDir = args.some(
+      (arg) =>
+        arg === '-t' ||
+        arg === '--target-directory' ||
+        arg.startsWith('--target-directory=') ||
+        (arg.startsWith('-t') && arg.length > 2),
+    )
+    const linkTargets = explicitDir ? operands : operands.slice(0, -1)
+    for (const target of linkTargets) {
+      if (isProtectedWritePath(target) || isRootPath(target) || isBlockDevicePath(target)) {
+        return result(
+          'L2',
+          'L2:protected-path',
+          `link target (${target}) points at a protected/high-risk path`,
+        )
+      }
     }
   }
   const protectedPath = pathsUnderProtected(candidates)
@@ -701,6 +757,16 @@ function decodeSimpleCommand(node: SyntaxNode, ctx: ClassifyContext): SimpleComm
   let dynamic = false
   const findings: InternalResult[] = []
   for (const assignment of assignments) {
+    const nameNode = assignment.childForFieldName('name')
+    const name = nameNode?.text ?? ''
+    if (!isSafeEnvAssignmentName(name)) {
+      findings.push(
+        unknown(
+          'unknown:env-assignment',
+          `environment assignment ${JSON.stringify(name || '(unknown)')} is not allowlisted`,
+        ),
+      )
+    }
     const value = assignment.childForFieldName('value')
     if (!value) continue
     const decoded = decodeNode(value, ctx)
@@ -846,6 +912,16 @@ function classifyRedirect(node: SyntaxNode, ctx: ClassifyContext): InternalResul
   if (['>', '>>', '>|', '&>', '&>>', '<>', '>&'].includes(op)) {
     if (decoded.dynamic || decoded.value === undefined) {
       return combine(...findings, unknown('unknown:dynamic-write', 'write redirect to a dynamic destination'))
+    }
+    if (isRelativeTraversalPath(decoded.value)) {
+      return combine(
+        ...findings,
+        result(
+          'L2',
+          'L2:relative-traversal',
+          `relative write redirection with ".." (${decoded.value}) cannot be safely classified`,
+        ),
+      )
     }
     if (isBlockDevicePath(decoded.value)) {
       return combine(...findings, result('deny', 'deny:write-block-device', `write redirect to block device ${decoded.value}`))
@@ -1044,11 +1120,27 @@ function classifyArgv(
       }
       return unknown('unknown:sudo-option', `unsupported sudo option ${arg}`)
     }
-    while (i < args.length && isEnvAssignmentToken(args[i]!)) i++
-    if (i >= args.length) return unknown('unknown:sudo-empty', 'sudo without a command')
+    const envFindings: InternalResult[] = []
+    while (i < args.length && isEnvAssignmentToken(args[i]!)) {
+      const name = args[i]!.slice(0, args[i]!.indexOf('='))
+      if (!isSafeEnvAssignmentName(name)) {
+        envFindings.push(
+          unknown('unknown:env-assignment', `environment assignment ${JSON.stringify(name)} is not allowlisted`),
+        )
+      }
+      i++
+    }
+    if (i >= args.length) {
+      return combine(...envFindings, unknown('unknown:sudo-empty', 'sudo without a command'))
+    }
     const nestedBase = commandBase(args[i]!)
-    if (!nestedBase) return unknown('unknown:command-path', `nested command "${args[i]}" is not an allowed path`)
-    return classifyArgv(nestedBase, args.slice(i + 1), ctx, depth + 1)
+    if (!nestedBase) {
+      return combine(
+        ...envFindings,
+        unknown('unknown:command-path', `nested command "${args[i]}" is not an allowed path`),
+      )
+    }
+    return combine(...envFindings, classifyArgv(nestedBase, args.slice(i + 1), ctx, depth + 1))
   }
 
   if (base === 'env') {
@@ -1079,11 +1171,27 @@ function classifyArgv(
       }
       break
     }
-    while (i < args.length && isEnvAssignmentToken(args[i]!)) i++
-    if (i >= args.length) return unknown('unknown:env-empty', 'env without a command')
+    const envFindings: InternalResult[] = []
+    while (i < args.length && isEnvAssignmentToken(args[i]!)) {
+      const name = args[i]!.slice(0, args[i]!.indexOf('='))
+      if (!isSafeEnvAssignmentName(name)) {
+        envFindings.push(
+          unknown('unknown:env-assignment', `environment assignment ${JSON.stringify(name)} is not allowlisted`),
+        )
+      }
+      i++
+    }
+    if (i >= args.length) {
+      return combine(...envFindings, unknown('unknown:env-empty', 'env without a command'))
+    }
     const nestedBase = commandBase(args[i]!)
-    if (!nestedBase) return unknown('unknown:command-path', `nested command "${args[i]}" is not an allowed path`)
-    return classifyArgv(nestedBase, args.slice(i + 1), ctx, depth + 1)
+    if (!nestedBase) {
+      return combine(
+        ...envFindings,
+        unknown('unknown:command-path', `nested command "${args[i]}" is not an allowed path`),
+      )
+    }
+    return combine(...envFindings, classifyArgv(nestedBase, args.slice(i + 1), ctx, depth + 1))
   }
 
   if (base === 'xargs') {
@@ -1298,6 +1406,12 @@ function classifyArgv(
   if (base === 'sort') {
     for (let i = 0; i < args.length; i++) {
       const arg = args[i]!
+      if (arg.startsWith('--compress')) {
+        return unknown(
+          'unknown:sort-compress-program',
+          'sort --compress-program executes an external program',
+        )
+      }
       let writes = false
       let target: string | undefined
       if (arg === '-o' || arg === '--output') {
@@ -1397,6 +1511,31 @@ function classifyArgv(
   }
 
   if (base === 'tar') {
+    const unsafeLongOptions = [
+      '--use-compress-program',
+      '--checkpoint-action',
+      '--to-command',
+      '--rsh-command',
+      '--info-script',
+      '--new-volume-script',
+      '--rmt-command',
+    ]
+    const hasExecOption = args.some((arg) => {
+      if (arg === '--') return false
+      if (arg.startsWith('--')) {
+        const name = arg.split('=', 1)[0]!
+        // GNU long options may be abbreviated; fail closed on any prefix
+        // that could resolve to an exec-capable option.
+        return unsafeLongOptions.some((opt) => opt.startsWith(name) && name.length >= 6)
+      }
+      if (arg.startsWith('-') && arg.length > 1) {
+        return arg.slice(1).includes('I') || arg.slice(1).includes('F')
+      }
+      return false
+    })
+    if (hasExecOption) {
+      return unknown('unknown:tar-exec-option', 'tar option can execute an external program')
+    }
     const flags = args.filter((arg) => arg.startsWith('-'))
     const hasList = flags.some((flag) => flag === '--list' || (flag.startsWith('-') && !flag.startsWith('--') && flag.slice(1).includes('t')))
     const hasWrite = flags.some((flag) => flag.startsWith('--extract') || flag === '--get' || flag.startsWith('--create') || flag.startsWith('--append') || flag.startsWith('--update') || (flag.startsWith('-') && !flag.startsWith('--') && /[xcrud]/.test(flag.slice(1))))
@@ -1695,7 +1834,22 @@ function classifyGit(args: string[], ctx: ClassifyContext): InternalResult {
   if (!sub) return unknown('unknown:git', 'git without a subcommand')
   const rest = args.slice(i + 1)
   const readOnly = new Set(['status', 'log', 'diff', 'show', 'rev-parse', 'describe', 'ls-files', 'blame', 'shortlog', 'cat-file'])
-  if (readOnly.has(sub)) return result('L0', `L0:git-${sub}`, `git ${sub} is read-only`)
+  if (readOnly.has(sub)) {
+    const driverExec = rest.some(
+      (arg) =>
+        arg === '--ext-diff' ||
+        arg.startsWith('--ext-diff=') ||
+        arg === '--textconv' ||
+        arg.startsWith('--textconv='),
+    )
+    if (driverExec) {
+      return unknown(
+        'unknown:git-driver-exec',
+        `git ${sub} with --ext-diff/--textconv can execute an external driver`,
+      )
+    }
+    return result('L0', `L0:git-${sub}`, `git ${sub} is read-only`)
+  }
   if (sub === 'remote') {
     if (rest.length === 0 || rest.every((arg) => ['-v', '--verbose', 'show', 'get-url'].includes(arg))) {
       return result('L0', 'L0:git-remote', 'git remote listing is read-only')

@@ -101,6 +101,7 @@ export {
   isBlockDevicePath,
   isRootPath,
   isHighRiskWritePath,
+  isSafeRemotePath,
 } from './approval-paths.js'
 export {
   ALLOW_ONCE_REACTION,
@@ -111,6 +112,7 @@ export {
   gateReactionForKey,
   type GateReaction,
 } from './approval-reactions.js'
+export { APPROVAL_PROMPT_ACTION_LIMIT_CHARS } from './approval-types.js'
 export type {
   ApprovalConfig,
   ApprovalPolicyRuleConfig,

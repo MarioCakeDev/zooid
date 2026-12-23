@@ -18,6 +18,13 @@ export interface ApprovalPolicyRuleConfig {
   extra_l0?: string[]
 }
 
+/**
+ * Maximum action/command length shown in full in a Matrix approval prompt.
+ * The gate refuses longer commands before prompting so the owner can never
+ * approve a truncated command that executes more than what was displayed.
+ */
+export const APPROVAL_PROMPT_ACTION_LIMIT_CHARS = 40_000
+
 export interface ApprovalConfig {
   /** Matrix MXIDs allowed to resolve prompts and revoke grants. */
   owners: string[]

@@ -179,6 +179,23 @@ describe('classifyGateAction', () => {
     }
   })
 
+  it('fails closed on relative or ".." SFTP paths', () => {
+    for (const tool of ['sftp-upload', 'sftp-download', 'sftp-list']) {
+      for (const remotePath of ['../../etc/passwd', 'etc/passwd', '/tmp/../etc/passwd']) {
+        const r = classifyGateAction(
+          { tool, profile: 'coolify', remotePath },
+          strict,
+          fakeClassifier('L0'),
+        )
+        expect(r, `${tool} ${remotePath}`).toMatchObject({
+          tier: 'unknown',
+          decision: 'prompt',
+          rule: 'unknown:sftp-path',
+        })
+      }
+    }
+  })
+
   it('classifies sessions: background mutated command preserves L2/deny, L0/L1 becomes L1', () => {
     expect(
       classifyGateAction(

@@ -1,6 +1,7 @@
 import {
   isBlockDevicePath,
   isProtectedWritePath,
+  isSafeRemotePath,
 } from './approval-paths.js'
 import type {
   ApprovalConfig,
@@ -143,6 +144,14 @@ export function classifyGateAction(
     if (typeof action.remotePath !== 'string' || action.remotePath.length === 0) {
       return result('unknown', 'prompt', 'unknown:missing-path', 'remote_path is required')
     }
+    if (!isSafeRemotePath(action.remotePath)) {
+      return result(
+        'unknown',
+        'prompt',
+        'unknown:sftp-path',
+        'remote_path must be absolute and must not contain ".." segments',
+      )
+    }
     if (isBlockDevicePath(action.remotePath)) {
       return result('L2', 'prompt', 'L2:sftp-block-device', 'SFTP access to a block device is high-risk')
     }
@@ -152,6 +161,14 @@ export function classifyGateAction(
   if (SFTP_WRITE_TOOLS.has(tool)) {
     if (typeof action.remotePath !== 'string' || action.remotePath.length === 0) {
       return result('unknown', 'prompt', 'unknown:missing-path', 'remote_path is required')
+    }
+    if (!isSafeRemotePath(action.remotePath)) {
+      return result(
+        'unknown',
+        'prompt',
+        'unknown:sftp-path',
+        'remote_path must be absolute and must not contain ".." segments',
+      )
     }
     if (isProtectedWritePath(action.remotePath)) {
       return result(

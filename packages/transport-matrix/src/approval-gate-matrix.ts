@@ -1,5 +1,6 @@
 import {
   ALLOW_ONCE_REACTION,
+  APPROVAL_PROMPT_ACTION_LIMIT_CHARS,
   DENY_REACTION,
   DESTRUCTIVE_CONFIRM_REACTION,
   GRANT_REACTION,
@@ -57,7 +58,7 @@ function fenceFor(value: string): string {
 }
 
 function capAction(value: string): string {
-  const limit = 40_000
+  const limit = APPROVAL_PROMPT_ACTION_LIMIT_CHARS
   if (value.length <= limit) return value
   return `${value.slice(0, limit)}\n… [truncated: ${value.length - limit} characters omitted; command too long for a Matrix event]`
 }

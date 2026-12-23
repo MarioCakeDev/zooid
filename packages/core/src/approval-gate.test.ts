@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { ApprovalGate } from './approval-gate.js'
+import { APPROVAL_PROMPT_ACTION_LIMIT_CHARS } from './approval-types.js'
 import type {
   ApprovalConfig,
   ApprovalGateHooks,
@@ -472,6 +473,35 @@ describe('ApprovalGate — auth and request validation', () => {
       code: 'UNAUTHENTICATED_SESSION',
     })
     expect(audit.some((r: any) => r.code === 'UNAUTHENTICATED_SESSION')).toBe(true)
+  })
+
+  it('denies commands above the approval prompt display limit without prompting', async () => {
+    const promptCalls: ApprovalPromptRequest[] = []
+    const { gate, token, audit } = makeGate({
+      hooks: {
+        prompt: async (r) => {
+          promptCalls.push(r)
+          return 'allow-once'
+        },
+      },
+    })
+    const command = `ls ${'a'.repeat(APPROVAL_PROMPT_ACTION_LIMIT_CHARS)}`
+    const res = await gate.authorize(req(token, { command }))
+    expect(res).toMatchObject({
+      decision: 'deny',
+      code: 'COMMAND_TOO_LONG',
+      rule: 'unknown:command-too-long',
+    })
+    expect(promptCalls).toHaveLength(0)
+    expect(audit).toMatchObject([
+      { event: 'approval.audit', decision: 'deny', code: 'COMMAND_TOO_LONG', source: 'fail-closed' },
+    ])
+
+    // A command exactly at the limit is still accepted/displayed in full.
+    const atLimit = `ls ${'a'.repeat(APPROVAL_PROMPT_ACTION_LIMIT_CHARS - 3)}`
+    expect(atLimit.length).toBe(APPROVAL_PROMPT_ACTION_LIMIT_CHARS)
+    const ok = await gate.authorize(req(token, { command: atLimit }))
+    expect(ok).toMatchObject({ decision: 'allow', code: 'ALLOWED' })
   })
 
   it('validates optional field types without coercing', async () => {

@@ -1,6 +1,7 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { GrantStore, SessionTokenStore } from './approval-grants.js'
 import { classifyGateAction, resolveApprovalPosture } from './approval-policy.js'
+import { APPROVAL_PROMPT_ACTION_LIMIT_CHARS } from './approval-types.js'
 import type {
   ApprovalAuditRecord,
   ApprovalConfig,
@@ -186,11 +187,18 @@ export class ApprovalGate {
       sessionType: asOptionalString(raw.session_type),
     }
     const policy = resolveApprovalPosture(this.config, binding.agentName, profile)
-    const classification = classifyGateAction(
-      action,
-      policy,
-      (command, opts) => this.classifyShell(command, opts),
-    )
+    const commandTooLong =
+      action.command !== undefined && action.command.length > APPROVAL_PROMPT_ACTION_LIMIT_CHARS
+    const classification: Classification = commandTooLong
+      ? {
+          tier: 'unknown',
+          decision: 'prompt',
+          rule: 'unknown:command-too-long',
+          reason: `command exceeds the ${APPROVAL_PROMPT_ACTION_LIMIT_CHARS}-character approval prompt limit and cannot be displayed in full`,
+          denied: false,
+          unclassified: true,
+        }
+      : classifyGateAction(action, policy, (command, opts) => this.classifyShell(command, opts))
     const summary = actionSummary(action)
     const brokerName = this.config.broker_name || 'ssh'
     const promptExpiresAt = this.now() + this.config.prompt_timeout_seconds * 1000
@@ -246,6 +254,23 @@ export class ApprovalGate {
         duration_ms: this.now() - startedAt,
       })
       return { ...decision, classification, request_id: requestId }
+    }
+
+    // Commands over the Matrix prompt display cap are refused before any
+    // prompt: the owner must never approve a command whose tail is hidden.
+    if (commandTooLong) {
+      await this.safeHardDeny(makePrompt('unknown'), classification)
+      return finalize(
+        {
+          decision: 'deny',
+          code: 'COMMAND_TOO_LONG',
+          reason: classification.reason,
+          tier: 'unknown',
+          rule: classification.rule,
+          classification,
+        },
+        'fail-closed',
+      )
     }
 
     // No-prompt policy denials (hard-deny list / read-command contract).

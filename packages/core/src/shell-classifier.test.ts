@@ -51,8 +51,9 @@ describe('tree-sitter-bash classifier — L0 read-only', () => {
     'bash -c "ls -la"',
     'bash <<\'EOF\'\nls -la\nEOF',
     'sudo -n ls -la',
-    'env FOO=1 ls -la',
-    'FOO=1 ls -la',
+    'env LANG=C ls -la',
+    'LANG=C ls -la',
+    'LC_ALL=C TZ=UTC date -u',
     'command -v ls',
     'ss -ltnp',
   ])('auto-allows %j', (command) => {
@@ -85,7 +86,7 @@ describe('tree-sitter-bash classifier — L1 mutation', () => {
     'find /tmp -name x -exec ls {} \\;',
     'find /tmp -name x -fprint /tmp/out',
     'sed -i "s/a/b/" /tmp/x',
-    'env FOO=1 systemctl restart nginx',
+    'env LANG=C systemctl restart nginx',
     'sudo -n systemctl restart nginx',
     'sh -c "systemctl restart nginx"',
     'xargs touch',
@@ -152,6 +153,18 @@ describe('tree-sitter-bash classifier — L2 destructive/high-risk', () => {
     'cp -t /etc src',
     'sort -o/etc/passwd file',
     'sort -uo /etc/x file',
+    'echo x > /usr/local/bin/ls',
+    'echo x > /bin/ls',
+    'touch /usr/local/bin/ls',
+    'cp /tmp/x /usr/bin/y',
+    'tee /sbin/x',
+    'echo x > /lib/x',
+    'echo x > /usr/lib/x',
+    'ln -s /etc/passwd /tmp/link',
+    'ln /etc/passwd /tmp/link',
+    'echo x > ../../etc/passwd',
+    'cp /tmp/x ../../etc/passwd',
+    'touch ../etc/x',
   ])('prompts as L2: %j', (command) => {
     const r = c(command)
     expect(r, `${command}: ${r.rule} ${r.reason}`).toMatchObject({
@@ -169,6 +182,10 @@ describe('tree-sitter-bash classifier — hard deny', () => {
     'rm -fr /',
     'rm -r /',
     'rm -rf /*',
+    'rm -rf ///',
+    'rm -rf /tmp/..',
+    'rm -rf /././',
+    'rm -rf /./*',
     'rm --recursive --force /',
     'sudo rm -rf /',
     'command rm -rf /',
@@ -238,6 +255,25 @@ describe('tree-sitter-bash classifier — fail closed unknown', () => {
     'unknown-command --flag',
     './local-script',
     '/tmp/ls',
+    '/bin/../../tmp/ls -la',
+    "'/bin/../../tmp/ls'",
+    'sudo /bin/../../tmp/id',
+    'command /bin/../../tmp/ls',
+    "/bin/../../tmp/sh -c 'ls'",
+    'PATH=/tmp/probe ls',
+    'BASH_ENV=/tmp/probe.sh bash -c true',
+    'LD_PRELOAD=/tmp/x.so id',
+    'env LD_PRELOAD=/tmp/x.so id',
+    'TAR_OPTIONS=--use-compress-program=/tmp/probe.sh tar -tf a.tar',
+    'FOO=1 ls -la',
+    'env FOO=1 ls -la',
+    'sort --compress-program=/tmp/probe.sh -S 1K /tmp/big',
+    'sort --compress-program /tmp/probe.sh file',
+    'tar -tf arch.tar --use-compress-program=/tmp/probe.sh',
+    'tar -tf arch.tar -I /tmp/probe.sh',
+    'tar -tf arch.tar --checkpoint=1 --checkpoint-action=exec=/tmp/probe.sh',
+    'tar -tf arch.tar --to-command=/tmp/probe.sh',
+    'tar -tf arch.tar --rsh-command=/tmp/probe.sh',
     'true ||',
     'cat < <> /tmp/x',
   ])('fails closed on %j', (command) => {
@@ -271,6 +307,22 @@ describe('tree-sitter-bash classifier — posture and extra allowlist', () => {
   it('still prompts git branch/tag mutations as L1 on permissive profiles', () => {
     expect(c('git branch -D old', { posture: 'permissive' }).tier).toBe('L1')
     expect(c('git tag v1', { posture: 'permissive' }).tier).toBe('L1')
+  })
+
+  it('fails closed on git read-only commands with external diff/textconv drivers', () => {
+    for (const command of [
+      'git diff --ext-diff',
+      'git log -p --ext-diff',
+      'git show --textconv HEAD',
+      'git diff --textconv',
+    ]) {
+      const r = c(command, { posture: 'permissive' })
+      expect(r, `${command}: ${r.rule} ${r.reason}`).toMatchObject({
+        tier: 'unknown',
+        decision: 'prompt',
+        unclassified: true,
+      })
+    }
   })
 
   it('supports extra_l0 commands without changing L2/deny/redirection rules', () => {

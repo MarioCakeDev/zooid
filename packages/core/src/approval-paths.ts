@@ -13,12 +13,35 @@ export function normalizePolicyPath(raw: string): string {
     : normalized
 }
 
+const PROTECTED_WRITE_PREFIXES = [
+  '/etc',
+  '/boot',
+  '/sys',
+  '/proc/sys',
+  // System executable/library directories: a write here can be turned into
+  // an L0 auto-allowed binary execution later, so they are always L2.
+  '/bin',
+  '/sbin',
+  '/usr/bin',
+  '/usr/sbin',
+  '/usr/local/bin',
+  '/usr/local/sbin',
+  '/lib',
+  '/lib32',
+  '/lib64',
+  '/libx32',
+  '/usr/lib',
+  '/usr/lib32',
+  '/usr/lib64',
+  '/usr/libx32',
+  '/usr/local/lib',
+]
+
 export function isProtectedWritePath(raw: string): boolean {
   if (!raw) return false
   const p = normalizePolicyPath(raw)
   if (!p.startsWith('/')) return false
-  const prefixes = ['/etc', '/boot', '/sys', '/proc/sys']
-  for (const prefix of prefixes) {
+  for (const prefix of PROTECTED_WRITE_PREFIXES) {
     if (p === prefix || p.startsWith(`${prefix}/`)) return true
   }
   if (p.endsWith('/authorized_keys') || p === '/root/.ssh/authorized_keys') return true
@@ -67,10 +90,17 @@ export function isBlockDevicePath(raw: string): boolean {
 export function isRootPath(raw: string): boolean {
   if (!raw) return false
   const trimmed = raw.trim()
-  if (trimmed === '/') return true
-  if (trimmed === '/*' || trimmed.startsWith('/*/')) return true
-  if (trimmed === '//' || trimmed === '/.' || trimmed === '/./') return true
-  return false
+  if (!trimmed.startsWith('/')) return false
+  const normalized = normalizePolicyPath(trimmed)
+  // `///`, `/././`, `/tmp/..` and `/./*` all collapse to `/` or `/*`.
+  return normalized === '/' || normalized === '/*'
+}
+
+/** True when a remote path is absolute and has no `..` traversal segment. */
+export function isSafeRemotePath(raw: string): boolean {
+  if (!raw || raw.includes('\0')) return false
+  if (!raw.startsWith('/')) return false
+  return !raw.split('/').includes('..')
 }
 
 export function isHighRiskWritePath(raw: string): boolean {
