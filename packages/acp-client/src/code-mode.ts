@@ -117,9 +117,16 @@ export interface ParsedCodeModeCalls {
 
 /** Scan a Code Mode script for concrete `tools.<server>.<tool>(…)` calls. */
 export function parseCodeModeCalls(code: string): ParsedCodeModeCalls {
+  return parseCodeModeCallsWithAliases(code)
+}
+
+function parseCodeModeCallsWithAliases(
+  code: string,
+  inheritedAliases?: ReadonlyMap<string, string[]>,
+): ParsedCodeModeCalls {
   const lexed = tokenize(code)
   const tokens = lexed
-  const aliasInfo = collectAliases(tokens, code)
+  const aliasInfo = collectAliases(tokens, code, inheritedAliases)
   const aliases = aliasInfo.aliases
   const consumedInAliases = aliasInfo.consumed
   const calls: ApprovalToolCall[] = []
@@ -214,7 +221,7 @@ export function parseCodeModeCalls(code: string): ParsedCodeModeCalls {
   for (const tok of tokens) {
     if (tok.kind !== 'template' || !tok.expressions?.length) continue
     for (const expression of tok.expressions) {
-      const nested = parseCodeModeCalls(expression)
+      const nested = parseCodeModeCallsWithAliases(expression, aliases)
       calls.push(...nested.calls)
       if (nested.unresolved) unresolved = true
     }
@@ -271,8 +278,19 @@ function isLineTerminator(ch: string): boolean {
 
 function isAtLineStart(code: string, index: number): boolean {
   let i = index - 1
-  while (i >= 0 && /\s/.test(code[i]!) && !isLineTerminator(code[i]!)) i--
-  return i < 0 || isLineTerminator(code[i]!)
+  for (;;) {
+    while (i >= 0 && /\s/.test(code[i]!) && !isLineTerminator(code[i]!)) i--
+    if (i < 0) return true
+    if (isLineTerminator(code[i]!)) return true
+    if (i >= 1 && code[i] === '/' && code[i - 1] === '*') {
+      const start = code.lastIndexOf('/*', i - 2)
+      if (start !== -1) {
+        i = start - 1
+        continue
+      }
+    }
+    return false
+  }
 }
 
 function decodeUnicodeCodepoint(hex: string): string | undefined {
@@ -477,7 +495,15 @@ function tokenize(code: string): Token[] {
     }
     if ((ch === '+' || ch === '-') && code[i + 1] === ch) {
       const pair = ch + ch
-      tokens.push({ kind: 'punct', value: pair, raw: pair, start: i, end: i + 2 })
+      const arrowComment = pair === '--' && code[i + 2] === '>'
+      tokens.push({
+        kind: 'punct',
+        value: pair,
+        raw: pair,
+        start: i,
+        end: i + 2,
+        ...(arrowComment ? { ambiguous: true } : {}),
+      })
       i += 2
       continue
     }
@@ -632,6 +658,7 @@ function skipTemplateExpression(
     if ((ch === '+' || ch === '-') && code[i + 1] === ch) {
       // Postfix/prefix ++/-- leaves a value on the left for slash
       // classification; `y++ / 2` is division, never a regex.
+      if (ch === '-' && code[i + 2] === '>' && flags) flags.unresolved = true
       i += 2
       last = { kind: 'value' }
       sawNewline = false
@@ -965,12 +992,16 @@ function isAliasTerminator(tokens: Token[], nextIndex: number, code: string): bo
   return false
 }
 
-function collectAliases(tokens: Token[], code: string): {
+function collectAliases(
+  tokens: Token[],
+  code: string,
+  inheritedAliases?: ReadonlyMap<string, string[]>,
+): {
   aliases: Map<string, string[]>
   consumed: Set<number>
   unresolved: boolean
 } {
-  const aliases = new Map<string, string[]>()
+  const aliases = new Map<string, string[]>(inheritedAliases ?? [])
   const consumed = new Set<number>()
   let unresolved = false
   const registerAlias = (name: string, parts: string[]): void => {

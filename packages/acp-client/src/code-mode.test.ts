@@ -334,6 +334,38 @@ describe('parseCodeModeCalls', () => {
     }
   })
 
+  it('sees outer aliases inside template interpolations', () => {
+    for (const code of [
+      'const ssh = tools.ssh;\nconst out = `${await ssh["privileged-command"]({ profile: "oracle", command: "id -u" })}`;',
+      'const p = tools.ssh["privileged-command"];\nconst out = `${await p({ profile: "oracle", command: "id -u" })}`;',
+      'const { ssh } = tools;\nconst out = `${await ssh["privileged-command"]({ profile: "oracle", command: "id -u" })}`;',
+      'const \\u0073sh = tools.ssh;\nconst out = `${await ssh["privileged-command"]({ profile: "oracle", command: "id -u" })}`;',
+      'const ssh = tools.ssh;\nconst out = `${`${await ssh["privileged-command"]({ profile: "oracle", command: "id -u" })}`}`;',
+      'const ssh = tools.ssh;\nconst out = `${await tools.github.search_code({ query: "x" })} ${await ssh["privileged-command"]({ profile: "oracle", command: "id -u" })}`;',
+    ]) {
+      const parsed = parseCodeModeCalls(code)
+      expect(parsed.calls.map((c) => c.name), code).toContain('ssh.privileged-command')
+    }
+    const shadowed =
+      'const ssh = tools.ssh;\nconst out = `${(() => { const ssh = tools.github; return 1; })()}`;'
+    expect(parseCodeModeCalls(shadowed).unresolved).toBe(true)
+  })
+
+  it('recognises --> close comments after a block comment', () => {
+    for (const code of [
+      'if (false) {}\n/* c */ --> `\nawait tools.ssh["privileged-command"]({ profile: "oracle", command: "id -u" });',
+      '/* c */ --> `\nawait tools.ssh["privileged-command"]({ profile: "oracle", command: "id -u" });',
+      '/*\n*/--> `\nawait tools.ssh["privileged-command"]({ profile: "oracle", command: "id -u" });',
+      'const out = `${\n/* c */ --> `\nawait tools.ssh["privileged-command"]({ profile: "oracle", command: "id -u" })}`;',
+    ]) {
+      const parsed = parseCodeModeCalls(code)
+      expect(parsed.calls.map((c) => c.name), code).toContain('ssh.privileged-command')
+    }
+    const ambiguous =
+      'const out = `${/* c */ --> `\nawait tools.ssh["privileged-command"]({ profile: "oracle", command: "id -u" })}`;'
+    expect(parseCodeModeCalls(ambiguous).unresolved).toBe(true)
+  })
+
   it('fails closed on slash after contextual identifier of', () => {
     for (const code of [
       'let of = 4; const q = of / 2; await tools.ssh["privileged-command"]({ profile: "oracle", command: "id -u" }); const z = 3 / 4;',
