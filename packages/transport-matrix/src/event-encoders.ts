@@ -419,10 +419,32 @@ function renderGatedCallDetails(call: GatedCallView): string | undefined {
   return undefined
 }
 
+function permissionMessageText(content: Record<string, unknown>): string | undefined {
+  const value = content.permission_message
+  if (typeof value !== 'string') return undefined
+  const trimmed = value.trim()
+  return trimmed.length > 0 ? trimmed : undefined
+}
+
+function cappedPermissionMessage(content: Record<string, unknown>): string | undefined {
+  const message = permissionMessageText(content)
+  return message === undefined ? undefined : capTextBytes(message, APPROVAL_PAYLOAD_MAX_BYTES)
+}
+
+function displayVerb(title: string, kind: string | undefined, command: string | undefined): string {
+  const head = toolHead(title)
+  if (command) return 'run'
+  if (SEARCH_TOOL_HEADS.has(head)) return searchVerb(title)
+  if (isFileTool(title, kind)) return pathToolVerb(title, kind)
+  return genericVerb(title, kind)
+}
+
 /**
  * Render a Code Mode (`execute`) approval. The full script is always shown in
- * a fenced block; any `gated_calls` headline is optional cosmetic enrichment
- * (the daemon itself does not parse the script and never auto-allows).
+ * a fenced block. A `permission_message` (concrete nested call detail carried
+ * through ACP `toolCall.content` text) is shown prominently; any
+ * `gated_calls` headline is optional legacy enrichment (the daemon itself does
+ * not parse the script and never auto-allows).
  */
 function renderCodeModeApproval(
   content: Record<string, unknown>,
@@ -430,6 +452,21 @@ function renderCodeModeApproval(
   title: string | undefined,
   code: string,
 ): string {
+  const permissionMessage = cappedPermissionMessage(content)
+  if (permissionMessage !== undefined) {
+    const sections: string[] = []
+    let header: string
+    if (!permissionMessage.includes('\n')) {
+      header = `🔐 ${who} wants to run: ${permissionMessage} — react 👍/👎`
+    } else {
+      const label = displayToolName(title ?? 'execute')
+      header = `🔐 ${who} wants to run a Code Mode script (${label}) — react 👍/👎`
+      sections.push(permissionMessage)
+    }
+    const script = capTextBytes(code, APPROVAL_PAYLOAD_MAX_BYTES)
+    sections.push(`Code Mode script:\n${fencedBlock(script, 'js')}`)
+    return [header, ...sections].join('\n\n')
+  }
   const gated = readGatedCalls(content)
   const totalGated =
     typeof content.gated_calls_total === 'number' &&
@@ -504,24 +541,29 @@ function renderDirectApproval(content: Record<string, unknown>, who: string): st
   const pattern = input ? firstString(input, ['pattern', 'query', 'search', 'glob']) : undefined
   const isSsh = head === 'ssh' || /^ssh[_.-]/i.test(title)
   const sections: string[] = []
+  const permissionMessage = cappedPermissionMessage(content)
+  let detailSection: 'command' | 'file' | 'generic' | undefined
+  let commandSectionPushed = false
   let header: string
+  const where = profile ? ` on ${profile}` : ''
 
   if (command) {
     const shown = capTextBytes(command, APPROVAL_PAYLOAD_MAX_BYTES)
+    detailSection = 'command'
     if (isSsh) {
-      const where = profile ? ` on ${profile}` : ''
       if (!shown.includes('\n')) {
         header = `🔐 ${who} wants to run: ${label}${where}: ${shown} — react 👍/👎`
       } else {
         header = `🔐 ${who} wants to run: ${label}${where} — react 👍/👎`
         sections.push(fencedBlock(shown, 'sh'))
+        commandSectionPushed = true
       }
     } else if (!shown.includes('\n')) {
       header = `🔐 ${who} wants to run: ${shown} — react 👍/👎`
     } else {
-      const where = profile ? ` on ${profile}` : ''
       header = `🔐 ${who} wants to run: ${label}${where} — react 👍/👎`
       sections.push(fencedBlock(shown, 'sh'))
+      commandSectionPushed = true
     }
   } else if (SEARCH_TOOL_HEADS.has(head)) {
     const subject = pattern ? `${pattern}${filepath ? ` in ${filepath}` : ''}` : filepath ?? label
@@ -533,18 +575,62 @@ function renderDirectApproval(content: Record<string, unknown>, who: string): st
     const diff = input ? toolCallDiff({ title, kind, raw_input: input }) : undefined
     if (diff) {
       sections.push(fencedBlock(diff, 'diff'))
+      detailSection = 'file'
     } else {
       const preview = editPreviewText(input)
-      if (preview) sections.push(fencedBlock(preview))
+      if (preview) {
+        sections.push(fencedBlock(preview))
+        detailSection = 'file'
+      }
     }
   } else {
     header = `🔐 ${who} wants to ${genericVerb(title, kind)}: ${label} — react 👍/👎`
     if (input && Object.keys(input).length > 0) {
       const detail = describeInputValue(input, APPROVAL_ARGS_MAX_BYTES, 'json')
-      if (detail) sections.push(detail)
+      if (detail) {
+        sections.push(detail)
+        detailSection = 'generic'
+      }
     } else if (typeof content.tool_input === 'string' && content.tool_input.length > 0) {
       const detail = describeInputValue(content.tool_input, APPROVAL_ARGS_MAX_BYTES)
-      if (detail) sections.push(detail)
+      if (detail) {
+        sections.push(detail)
+        detailSection = 'generic'
+      }
+    }
+  }
+
+  if (permissionMessage !== undefined) {
+    // `permission_message` is free-form agent text. Only let it replace the
+    // rendered command header/section when it is exactly the full rendered
+    // call we would print (tool + profile + complete command, single-line or
+    // fenced). Otherwise keep the original header and fenced detail alongside
+    // the message, so a message can never hide the concrete input.
+    const shown = command !== undefined ? capTextBytes(command, APPROVAL_PAYLOAD_MAX_BYTES) : undefined
+    const singleCall = shown !== undefined ? `${label}${where}: ${shown}` : undefined
+    const fencedCall =
+      shown !== undefined
+        ? `${label}${where}:\n${fencedBlock(shown, 'sh')}`
+        : undefined
+    const covered =
+      command !== undefined &&
+      detailSection === 'command' &&
+      (permissionMessage === singleCall || permissionMessage === fencedCall)
+    if (covered && detailSection === 'command') {
+      sections.length = 0
+      detailSection = undefined
+    }
+    if (covered && !permissionMessage.includes('\n')) {
+      header = `🔐 ${who} wants to ${displayVerb(title, kind, command)}: ${permissionMessage} — react 👍/👎`
+    } else {
+      sections.unshift(permissionMessage)
+    }
+    // Single-line commands normally live only in the header. When the message
+    // is not the exact full call, keep a fenced copy so nothing concrete is
+    // hidden.
+    if (command && !covered && !commandSectionPushed && shown !== undefined) {
+      sections.push(fencedBlock(shown, 'sh'))
+      detailSection = 'command'
     }
   }
 

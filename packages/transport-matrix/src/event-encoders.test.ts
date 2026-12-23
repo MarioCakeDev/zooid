@@ -611,6 +611,293 @@ describe('toActivityNoticeBody', () => {
     expect(body).toContain(script)
   })
 
+  it('renders the plugin permission message prominently above the full Code Mode script', () => {
+    const script = [
+      'const out = await tools.ssh["privileged-command"]({ profile: "oracle", command: "id -u" });',
+      'return out;',
+    ].join('\n')
+    const body = toActivityNoticeBody(
+      'dev.zooid.approval_request',
+      {
+        code_mode: true,
+        tool_title: 'execute',
+        tool_input: { code: script },
+        permission_message: 'ssh.privileged-command on oracle: id -u',
+      },
+      'infra',
+    )
+    expect(body).toBeDefined()
+    expect(body).toContain(
+      '🔐 infra wants to run: ssh.privileged-command on oracle: id -u — react 👍/👎',
+    )
+    expect(body).toContain('Code Mode script:')
+    expect(body).toContain(script)
+    expect(body).not.toContain('Code Mode script (execute)')
+  })
+
+  it('renders a multiline fenced permission message and still includes the Code Mode script', () => {
+    const command = 'set -e\ncd /app\necho "safe"'
+    const message = `ssh.privileged-command on coolify:\n\`\`\`sh\n${command}\n\`\`\``
+    const script = 'await tools.ssh["privileged-command"]({ profile: "coolify", command: "set -e" });'
+    const body = toActivityNoticeBody(
+      'dev.zooid.approval_request',
+      {
+        code_mode: true,
+        tool_title: 'execute',
+        tool_input: { code: script },
+        permission_message: message,
+      },
+      'infra',
+    )
+    expect(body).toContain('🔐 infra wants to run a Code Mode script (execute) — react 👍/👎')
+    expect(body).toContain(message)
+    expect(body).toContain('Code Mode script:')
+    expect(body).toContain(script)
+  })
+
+  it('renders a multiline permission message unchanged when it carries no fences', () => {
+    const message = 'ssh.privileged-command on coolify:\nline one\nline two'
+    const body = toActivityNoticeBody(
+      'dev.zooid.approval_request',
+      {
+        code_mode: true,
+        tool_title: 'execute',
+        tool_input: { code: 'return 1' },
+        permission_message: message,
+      },
+      'infra',
+    )
+    expect(body).toContain(message)
+    expect(body).toContain('```js\nreturn 1\n```')
+  })
+
+  it('caps an oversized permission message with an explicit truncation marker and stays within the body budget', () => {
+    const message = `ssh.privileged-command on oracle: ${'x'.repeat(60_000)}`
+    const body = toActivityNoticeBody(
+      'dev.zooid.approval_request',
+      {
+        code_mode: true,
+        tool_title: 'execute',
+        tool_input: { code: 'return 1' },
+        permission_message: message,
+      },
+      'infra',
+    )
+    expect(body).toContain('[truncated:')
+    expect(Buffer.byteLength(body!, 'utf8')).toBeLessThanOrEqual(50_000)
+    expect(body).toContain('Code Mode script:')
+  })
+
+  it('uses permission_message for a direct MCP approval while keeping file diffs', () => {
+    const body = toActivityNoticeBody(
+      'dev.zooid.approval_request',
+      {
+        tool_kind: 'execute',
+        tool_title: 'ssh_privileged-command',
+        tool_input: { profile: 'oracle', command: 'id -u' },
+        permission_message: 'ssh.privileged-command on oracle: id -u',
+      },
+      'infra',
+    )
+    expect(body).toBe(
+      '🔐 infra wants to run: ssh.privileged-command on oracle: id -u — react 👍/👎',
+    )
+
+    const multiline = toActivityNoticeBody(
+      'dev.zooid.approval_request',
+      {
+        tool_kind: 'execute',
+        tool_title: 'ssh_privileged-command',
+        tool_input: { profile: 'oracle', command: 'set -e\nid -u' },
+        permission_message: 'ssh.privileged-command on oracle:\n```sh\nset -e\nid -u\n```',
+      },
+      'infra',
+    )
+    expect(multiline).toContain('🔐 infra wants to run: ssh.privileged-command on oracle — react 👍/👎')
+    expect(multiline).toContain('```sh\nset -e\nid -u\n```')
+    expect(multiline?.match(/set -e/g)).toHaveLength(1)
+
+    const edit = toActivityNoticeBody(
+      'dev.zooid.approval_request',
+      {
+        tool_kind: 'edit',
+        tool_title: 'edit',
+        tool_input: {
+          filepath: '/workspace/src/x.ts',
+          oldString: 'const a = 1',
+          newString: 'const a = 2',
+        },
+        permission_message: 'some-permission-hook detail',
+      },
+      'dev',
+    )
+    expect(edit).toContain('some-permission-hook detail')
+    expect(edit).toContain('-const a = 1')
+    expect(edit).toContain('+const a = 2')
+  })
+
+  it('renders a plugin permission message prominently and still shows the full Code Mode script', () => {
+    const script = 'await tools.ssh["privileged-command"]({ profile: "oracle", command: "id -u" });'
+    const permissionMessage = 'ssh.privileged-command on oracle: id -u'
+    const body = toActivityNoticeBody(
+      'dev.zooid.approval_request',
+      {
+        code_mode: true,
+        tool_title: 'execute',
+        tool_input: { code: script },
+        permission_message: permissionMessage,
+      },
+      'infra',
+    )
+    expect(body).toBe(
+      [
+        `🔐 infra wants to run: ${permissionMessage} — react 👍/👎`,
+        `Code Mode script:\n\`\`\`js\n${script}\n\`\`\``,
+      ].join('\n\n'),
+    )
+    expect(body).not.toContain('wants to use: execute')
+  })
+
+  it('keeps a multiline fenced permission message above the Code Mode script', () => {
+    const script = 'await tools.ssh["privileged-command"]({ profile: "coolify", command: "set -e; id -u" });'
+    const permissionMessage = [
+      'ssh.privileged-command on coolify:',
+      '```sh',
+      'set -e',
+      'id -u',
+      'docker ps --format "{{.Names}}"',
+      '```',
+    ].join('\n')
+    const body = toActivityNoticeBody(
+      'dev.zooid.approval_request',
+      {
+        permission_message: permissionMessage,
+        tool_title: 'execute',
+        tool_input: { code: script },
+      },
+      'infra',
+    )
+    expect(body).toContain('🔐 infra wants to run a Code Mode script (execute) — react 👍/👎')
+    expect(body).toContain(permissionMessage)
+    expect(body).toContain(`Code Mode script:\n\`\`\`js\n${script}\n\`\`\``)
+    // The message comes before the script.
+    expect(body!.indexOf(permissionMessage)).toBeLessThan(body!.indexOf('Code Mode script:'))
+  })
+
+  it('truncates an oversized permission message with an explicit marker within the body budget', () => {
+    const message = `ssh.privileged-command on oracle: ${'x'.repeat(60_000)}`
+    const body = toActivityNoticeBody(
+      'dev.zooid.approval_request',
+      {
+        tool_title: 'execute',
+        tool_input: { code: 'return 1' },
+        permission_message: message,
+      },
+      'infra',
+    )
+    expect(body).toContain('[truncated:')
+    expect(Buffer.byteLength(body!, 'utf8')).toBeLessThanOrEqual(50_000)
+  })
+
+  it('uses a direct-tool permission message as the header without duplicating the command block', () => {
+    const message = 'ssh.privileged-command on oracle: id -u'
+    const body = toActivityNoticeBody(
+      'dev.zooid.approval_request',
+      {
+        tool_kind: 'execute',
+        tool_title: 'ssh_privileged-command',
+        tool_input: { profile: 'oracle', command: 'id -u' },
+        permission_message: message,
+      },
+      'infra',
+    )
+    expect(body).toBe(`🔐 infra wants to run: ${message} — react 👍/👎`)
+  })
+
+  it('keeps concrete command detail when a free-form permission message omits it', () => {
+    const body = toActivityNoticeBody(
+      'dev.zooid.approval_request',
+      {
+        tool_kind: 'execute',
+        tool_title: 'ssh_privileged-command',
+        tool_input: { profile: 'oracle', command: 'rm -rf /tmp/x' },
+        permission_message: 'Run remote command',
+      },
+      'infra',
+    )
+    expect(body).toContain(
+      '🔐 infra wants to run: ssh.privileged-command on oracle: rm -rf /tmp/x — react 👍/👎',
+    )
+    expect(body).toContain('Run remote command')
+    expect(body).toContain('```sh\nrm -rf /tmp/x\n```')
+  })
+
+  it('keeps concrete input detail when a free-form permission message omits it', () => {
+    const body = toActivityNoticeBody(
+      'dev.zooid.approval_request',
+      {
+        tool_title: 'github_search_code',
+        tool_input: { query: 'needle', page: 2 },
+        permission_message: 'Approve remote search',
+      },
+      'infra',
+    )
+    expect(body).toContain('🔐 infra wants to use: github_search_code — react 👍/👎')
+    expect(body).toContain('Approve remote search')
+    expect(body).toContain('"query": "needle"')
+    expect(body).toContain('"page": 2')
+  })
+
+  it('does not treat a short command as covered by a longer permission message', () => {
+    const body = toActivityNoticeBody(
+      'dev.zooid.approval_request',
+      {
+        tool_kind: 'execute',
+        tool_title: 'ssh_privileged-command',
+        tool_input: { profile: 'oracle', command: 'id' },
+        permission_message: 'ssh.privileged-command on oracle: id -u',
+      },
+      'infra',
+    )
+    expect(body).toContain('🔐 infra wants to run: ssh.privileged-command on oracle: id — react 👍/👎')
+    expect(body).toContain('ssh.privileged-command on oracle: id -u')
+    expect(body).toContain('```sh\nid\n```')
+  })
+
+  it('does not treat a short command inside prose as covered', () => {
+    const body = toActivityNoticeBody(
+      'dev.zooid.approval_request',
+      {
+        tool_kind: 'execute',
+        tool_title: 'ssh_privileged-command',
+        tool_input: { profile: 'oracle', command: 'ls' },
+        permission_message: 'Also harmless',
+      },
+      'infra',
+    )
+    expect(body).toContain('🔐 infra wants to run: ssh.privileged-command on oracle: ls — react 👍/👎')
+    expect(body).toContain('Also harmless')
+    expect(body).toContain('```sh\nls\n```')
+  })
+
+  it('keeps tool and profile context when a permission message only repeats the command', () => {
+    const body = toActivityNoticeBody(
+      'dev.zooid.approval_request',
+      {
+        tool_kind: 'execute',
+        tool_title: 'ssh_privileged-command',
+        tool_input: { profile: 'oracle', command: 'id -u' },
+        permission_message: 'id -u',
+      },
+      'infra',
+    )
+    expect(body).toContain(
+      '🔐 infra wants to run: ssh.privileged-command on oracle: id -u — react 👍/👎',
+    )
+    expect(body).toContain('id -u')
+    expect(body).toContain('```sh\nid -u\n```')
+  })
+
   it('renders the whole Code Mode script when no gated nested call was identified', () => {
     const script = `const long = "${'y'.repeat(3000)}";\nreturn tools.ghost.run({ x: 1 });`
     const body = toActivityNoticeBody(

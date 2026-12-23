@@ -16,6 +16,8 @@ export interface RegisteredApproval {
   toolInput?: unknown
   /** Optional display hint that this approval wraps a Code Mode (`execute`) request. */
   codeMode?: boolean
+  /** Optional concrete-call detail carried as text on the ACP permission request. */
+  permissionMessage?: string
   /** Optional cosmetic nested calls to name in the approval prompt. */
   gatedCalls?: ApprovalToolCall[]
   options: ApprovalRequest['options']
@@ -67,6 +69,7 @@ export class ApprovalCorrelator extends EventEmitter {
       toolKind: req.toolKind,
       toolTitle: req.toolTitle,
       toolInput: req.toolInput,
+      ...(req.permissionMessage !== undefined ? { permissionMessage: req.permissionMessage } : {}),
       ...(req.codeMode !== undefined ? { codeMode: req.codeMode } : {}),
       ...(req.gatedCalls !== undefined ? { gatedCalls: req.gatedCalls } : {}),
       options: req.options,
@@ -169,6 +172,7 @@ export class ApprovalCorrelator extends EventEmitter {
       toolKind: entry.toolKind,
       toolTitle: entry.toolTitle,
       toolInput: entry.toolInput,
+      ...(entry.permissionMessage !== undefined ? { permissionMessage: entry.permissionMessage } : {}),
       ...(entry.codeMode !== undefined ? { codeMode: entry.codeMode } : {}),
       ...(entry.gatedCalls !== undefined ? { gatedCalls: entry.gatedCalls } : {}),
       options: entry.options,

@@ -121,6 +121,27 @@ describe('boundApprovalContent', () => {
     expect(JSON.stringify(longOptions[0]!.optionId)).toContain('truncated')
   })
 
+  it('bounds a large permission_message with an explicit truncation marker', () => {
+    const bounded = boundApprovalContent({
+      approval_id: 'a1',
+      tool_title: 'execute',
+      tool_input: { code: 'return 1' },
+      permission_message: 'ssh.privileged-command on oracle: ' + 'x'.repeat(60_000),
+    })
+    expect(jsonBytes(bounded)).toBeLessThanOrEqual(APPROVAL_EVENT_CONTENT_MAX_BYTES)
+    expect(JSON.stringify(bounded.permission_message)).toContain('[truncated:')
+  })
+
+  it('bounds an oversized permission_message with an explicit truncation marker', () => {
+    const bounded = boundApprovalContent({
+      approval_id: 'a1',
+      tool_title: 'execute',
+      permission_message: `ssh.privileged-command on oracle: ${'p'.repeat(60_000)}`,
+    })
+    expect(jsonBytes(bounded)).toBeLessThanOrEqual(APPROVAL_EVENT_CONTENT_MAX_BYTES)
+    expect(String(bounded.permission_message)).toContain('[truncated:')
+  })
+
   it('leaves a normal approval content untouched', () => {
     const content = {
       approval_id: 'a1',

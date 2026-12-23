@@ -125,6 +125,64 @@ describe('permission approvals', () => {
     expect(seen?.toolInput).toEqual({ code: script })
   })
 
+  it('reads text items from toolCall.content as permissionMessage and ignores diff/terminal entries', async () => {
+    let seen: ApprovalRequest | undefined
+    const onApprovalRequest = vi.fn(async (req: ApprovalRequest) => {
+      seen = req
+      return { decision: 'cancel' as const }
+    })
+    const { callbacks } = makeClient(onApprovalRequest)
+    const script = 'await tools.ssh["privileged-command"]({ profile: "oracle", command: "id -u" });'
+    const res = await callbacks.requestPermission({
+      sessionId: 's1',
+      toolCall: {
+        toolCallId: 'tc1',
+        title: 'execute',
+        rawInput: { code: script },
+        content: [
+          { type: 'diff', path: '/tmp/x', oldText: 'a', newText: 'b' },
+          { type: 'terminal', terminalId: 'term-1' },
+          { type: 'content', content: { type: 'image', mimeType: 'image/png', data: 'AAAA' } },
+          { type: 'content', content: { type: 'text', text: 'ssh.privileged-command on oracle: id -u' } },
+          { type: 'content', content: { type: 'text', text: '   ' } },
+          { type: 'content', content: { type: 'text', text: 'second detail' } },
+        ],
+      },
+      options,
+    })
+    expect(res).toEqual({ outcome: { outcome: 'cancelled' } })
+    expect(seen).toMatchObject({
+      toolTitle: 'execute',
+      toolInput: { code: script },
+      permissionMessage: 'ssh.privileged-command on oracle: id -u\n\nsecond detail',
+    })
+  })
+
+  it('omits permissionMessage when toolCall.content carries no text items', async () => {
+    let seen: ApprovalRequest | undefined
+    const onApprovalRequest = vi.fn(async (req: ApprovalRequest) => {
+      seen = req
+      return { decision: 'cancel' as const }
+    })
+    const { callbacks } = makeClient(onApprovalRequest)
+    await callbacks.requestPermission({
+      sessionId: 's1',
+      toolCall: {
+        toolCallId: 'tc1',
+        title: 'edit',
+        rawInput: { filepath: '/tmp/x' },
+        content: [
+          { type: 'diff', path: '/tmp/x', oldText: 'a', newText: 'b' },
+          { type: 'content', content: { type: 'text', text: '   ' } },
+        ],
+      },
+      options,
+    })
+    expect(onApprovalRequest).toHaveBeenCalledTimes(1)
+    expect(seen).toBeDefined()
+    expect('permissionMessage' in seen!).toBe(false)
+  })
+
   it('passes direct-tool approvals through unchanged', async () => {
     let seen: ApprovalRequest | undefined
     const onApprovalRequest = vi.fn(async (req: ApprovalRequest) => {

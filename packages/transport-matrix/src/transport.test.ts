@@ -765,6 +765,210 @@ describe('matrix transport /transactions', () => {
     expect(prompt?.content?.body).not.toContain('wants to use: execute')
   })
 
+  it('forwards permissionMessage as permission_message and renders it in the prompt', async () => {
+    const { transport, approvals, client } = makeTransport()
+    await postTxn(transport.app, {
+      events: [
+        {
+          type: 'm.room.message',
+          event_id: '$root',
+          room_id: '!r:example.com',
+          sender: '@alice:example.com',
+          content: {
+            msgtype: 'm.text',
+            body: 'hi',
+            'm.mentions': { user_ids: ['@architect:example.com'] },
+          },
+        },
+      ],
+    })
+    await settleTurn()
+    const script = `await tools.ssh["privileged-command"]({ profile: "oracle", command: "id -u" });`
+    const permissionMessage = 'ssh.privileged-command on oracle: id -u'
+    approvals.emit('registered', {
+      approvalId: 'a2c',
+      sessionId: 'sess-$root',
+      toolCallId: 't2c',
+      toolTitle: 'execute',
+      toolInput: { code: script },
+      permissionMessage,
+      options: [{ optionId: 'allow_once', name: 'Allow', kind: 'allow_once' }],
+    })
+    await new Promise((r) => setImmediate(r))
+
+    const customCalls = (client.sendCustomEvent as unknown as { mock: { calls: unknown[][] } }).mock.calls
+      .map((c) => c[0] as { eventType?: string; content?: Record<string, unknown> })
+    const approval = customCalls.find(
+      (c) => c.eventType === 'dev.zooid.approval_request' && c.content?.approval_id === 'a2c',
+    )
+    expect(approval?.content?.permission_message).toBe(permissionMessage)
+    const prompt = (client.sendMessage as unknown as { mock: { calls: unknown[][] } }).mock.calls
+      .map((c) => c[0] as { content?: { msgtype?: string; body?: string } })
+      .find((c) => c.content?.body?.includes('Code Mode script:'))
+    expect(prompt?.content?.msgtype).toBe('m.text')
+    expect(prompt?.content?.body).toContain(
+      '🔐 architect wants to run: ssh.privileged-command on oracle: id -u — react 👍/👎',
+    )
+    expect(prompt?.content?.body).toContain(script)
+    const reactions = customCalls.filter((c) => c.eventType === 'm.reaction')
+    expect(reactions.map((c) => (c.content?.['m.relates_to'] as { key?: string })?.key).sort()).toEqual(
+      ['👍', '👎'].sort(),
+    )
+  })
+
+  it('bounds an oversized permission_message under the Matrix event limit and still prompts/seeds', async () => {
+    const { transport, approvals, client } = makeTransport()
+    await postTxn(transport.app, {
+      events: [
+        {
+          type: 'm.room.message',
+          event_id: '$root',
+          room_id: '!r:example.com',
+          sender: '@alice:example.com',
+          content: {
+            msgtype: 'm.text',
+            body: 'hi',
+            'm.mentions': { user_ids: ['@architect:example.com'] },
+          },
+        },
+      ],
+    })
+    await settleTurn()
+    approvals.emit('registered', {
+      approvalId: 'a4',
+      sessionId: 'sess-$root',
+      toolCallId: 't4',
+      toolTitle: 'execute',
+      toolInput: { code: `// ${'c'.repeat(40_000)}` },
+      permissionMessage: `ssh.privileged-command on oracle: ${'p'.repeat(60_000)}`,
+      options: [{ optionId: 'allow_once', name: 'Allow', kind: 'allow_once' }],
+    })
+    await new Promise((r) => setImmediate(r))
+
+    const customCalls = (client.sendCustomEvent as unknown as { mock: { calls: unknown[][] } }).mock.calls
+      .map((c) => c[0] as { eventType?: string; content?: Record<string, unknown> })
+    const approval = customCalls.find(
+      (c) => c.eventType === 'dev.zooid.approval_request' && c.content?.approval_id === 'a4',
+    )
+    expect(approval).toBeDefined()
+    expect(Buffer.byteLength(JSON.stringify(approval!.content), 'utf8')).toBeLessThanOrEqual(48_000)
+    expect(String(approval!.content?.permission_message)).toContain('[truncated:')
+    const prompt = (client.sendMessage as unknown as { mock: { calls: unknown[][] } }).mock.calls
+      .map((c) => c[0] as { content?: { msgtype?: string; body?: string } })
+      .find((c) => c.content?.body?.includes('Code Mode script:'))
+    expect(prompt?.content?.msgtype).toBe('m.text')
+    expect(prompt?.content?.body).toContain('[truncated:')
+    const reactions = customCalls.filter((c) => c.eventType === 'm.reaction')
+    expect(reactions.map((c) => (c.content?.['m.relates_to'] as { key?: string })?.key).sort()).toEqual(
+      ['👍', '👎'].sort(),
+    )
+  })
+
+  it('forwards permissionMessage to the approval event and renders it with the Code Mode script', async () => {
+    const { transport, approvals, client } = makeTransport()
+    await postTxn(transport.app, {
+      events: [
+        {
+          type: 'm.room.message',
+          event_id: '$root',
+          room_id: '!r:example.com',
+          sender: '@alice:example.com',
+          content: {
+            msgtype: 'm.text',
+            body: 'hi',
+            'm.mentions': { user_ids: ['@architect:example.com'] },
+          },
+        },
+      ],
+    })
+    await settleTurn()
+    const script = 'await tools.ssh["privileged-command"]({ profile: "oracle", command: "id -u" });'
+    const permissionMessage = 'ssh.privileged-command on oracle: id -u'
+    approvals.emit('registered', {
+      approvalId: 'a2m',
+      sessionId: 'sess-$root',
+      toolCallId: 't2m',
+      codeMode: true,
+      toolTitle: 'execute',
+      toolInput: { code: script },
+      permissionMessage,
+      options: [{ optionId: 'allow_once', name: 'Allow', kind: 'allow_once' }],
+    })
+    await new Promise((r) => setImmediate(r))
+
+    const approval = (client.sendCustomEvent as unknown as { mock: { calls: unknown[][] } }).mock.calls
+      .map((c) => c[0] as { eventType?: string; content?: Record<string, unknown> })
+      .find((c) => c.eventType === 'dev.zooid.approval_request' && c.content?.approval_id === 'a2m')
+    expect(approval?.content).toMatchObject({
+      approval_id: 'a2m',
+      code_mode: true,
+      permission_message: permissionMessage,
+    })
+    const prompt = (client.sendMessage as unknown as { mock: { calls: unknown[][] } }).mock.calls
+      .map((c) => c[0] as { content?: { msgtype?: string; body?: string } })
+      .find((c) => c.content?.body?.includes(permissionMessage))
+    expect(prompt?.content?.msgtype).toBe('m.text')
+    expect(prompt?.content?.body).toContain(
+      `🔐 architect wants to run: ${permissionMessage} — react 👍/👎`,
+    )
+    expect(prompt?.content?.body).toContain('Code Mode script:')
+    expect(prompt?.content?.body).toContain(script)
+    const reactions = (client.sendCustomEvent as unknown as { mock: { calls: unknown[][] } }).mock.calls
+      .filter((c) => (c[0] as { eventType?: string }).eventType === 'm.reaction')
+      .map((c) => (c[0] as { content?: { 'm.relates_to'?: { key?: string } } }).content?.['m.relates_to']?.key)
+      .sort()
+    expect(reactions).toEqual(['👍', '👎'].sort())
+  })
+
+  it('bounds a huge permission_message and still posts the prompt and seeded reactions', async () => {
+    const { transport, approvals, client } = makeTransport()
+    await postTxn(transport.app, {
+      events: [
+        {
+          type: 'm.room.message',
+          event_id: '$root',
+          room_id: '!r:example.com',
+          sender: '@alice:example.com',
+          content: {
+            msgtype: 'm.text',
+            body: 'hi',
+            'm.mentions': { user_ids: ['@architect:example.com'] },
+          },
+        },
+      ],
+    })
+    await settleTurn()
+    approvals.emit('registered', {
+      approvalId: 'a4',
+      sessionId: 'sess-$root',
+      toolCallId: 't4',
+      codeMode: true,
+      toolTitle: 'execute',
+      toolInput: { code: `// ${'q'.repeat(70_000)}` },
+      permissionMessage: `ssh.privileged-command on oracle: ${'x'.repeat(70_000)}`,
+      options: [{ optionId: 'allow_once', name: 'Allow', kind: 'allow_once' }],
+    })
+    await new Promise((r) => setImmediate(r))
+
+    const customCalls = (client.sendCustomEvent as unknown as { mock: { calls: unknown[][] } }).mock.calls
+      .map((c) => c[0] as { eventType?: string; content?: Record<string, unknown> })
+    const approval = customCalls.find(
+      (c) => c.eventType === 'dev.zooid.approval_request' && c.content?.approval_id === 'a4',
+    )
+    expect(approval).toBeDefined()
+    expect(Buffer.byteLength(JSON.stringify(approval!.content), 'utf8')).toBeLessThanOrEqual(48_000)
+    expect(JSON.stringify(approval!.content)).toContain('[truncated:')
+
+    const prompt = (client.sendMessage as unknown as { mock: { calls: unknown[][] } }).mock.calls
+      .map((c) => c[0] as { content?: { msgtype?: string; body?: string } })
+      .find((c) => c.content?.body?.includes('Code Mode script:'))
+    expect(prompt?.content?.msgtype).toBe('m.text')
+    expect(Buffer.byteLength(prompt?.content?.body ?? '', 'utf8')).toBeLessThanOrEqual(50_000)
+    expect(prompt?.content?.body).toContain('[truncated:')
+    const reactions = customCalls.filter((c) => c.eventType === 'm.reaction')
+    expect(reactions).toHaveLength(2)
+  })
+
   it('keeps approval event content under the Matrix size limit and still prompts/seeds', async () => {
     const { transport, approvals, client } = makeTransport()
     await postTxn(transport.app, {
