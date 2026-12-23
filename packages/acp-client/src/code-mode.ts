@@ -574,7 +574,8 @@ function skipTemplateExpression(
       continue
     }
     if (isIdentStart(ch) || (ch === '\\' && code[i + 1] === 'u')) {
-      const propertyAccess: boolean = last.kind === 'punct' && last.value === '.'
+      const propertyAccess: boolean =
+        last.kind === 'punct' && (last.value === '.' || last.value === '#')
       let word = ''
       if (isIdentStart(ch)) {
         word += ch
@@ -650,6 +651,7 @@ const REGEX_PRECEDING_PUNCT = new Set([
   '~',
   '<',
   '>',
+  '/',
 ])
 
 const REGEX_PRECEDING_KEYWORDS = new Set([
@@ -682,7 +684,9 @@ function slashKindForToken(tokens: Token[]): SlashKind {
   if (!prev) return 'regex'
   if (prev.kind === 'ident') {
     const before = tokens[tokens.length - 2]
-    if (before?.kind === 'punct' && before.value === '.') return 'division'
+    if (before?.kind === 'punct' && (before.value === '.' || before.value === '#')) {
+      return 'division'
+    }
     return REGEX_PRECEDING_KEYWORDS.has(prev.value) ? 'regex' : 'division'
   }
   if (prev.kind === 'punct') {
@@ -882,8 +886,8 @@ function isAliasTerminator(tokens: Token[], nextIndex: number, code: string): bo
   const prev = tokens[nextIndex - 1]
   if (prev && /[\r\n]/.test(code.slice(prev.end, tok.start))) {
     // ASI is suppressed when the next token can continue the expression
-    // (member/call/operator); leave those to the main scanner.
-    return tok.kind !== 'punct'
+    // (call/member/operator/template tag); leave those to the main scanner.
+    return tok.kind !== 'punct' && tok.kind !== 'template'
   }
   return false
 }

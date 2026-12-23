@@ -228,6 +228,41 @@ describe('parseCodeModeCalls', () => {
     }
   })
 
+  it('does not treat a newline-followed tagged template as an alias terminator', () => {
+    for (const code of [
+      'const x = tools.ssh["privileged-command"]\n`x`;',
+      'const { x } = tools.ssh["privileged-command"]\n`x`;',
+    ]) {
+      const parsed = parseCodeModeCalls(code)
+      expect(parsed.calls.length > 0 || parsed.unresolved, code).toBe(true)
+    }
+  })
+
+  it('classifies private-field keyword names as values before division', () => {
+    const plain =
+      'class C { #return = 4; m() { return this.#return / 2; } }\nconst c = new C(); await tools.ssh["privileged-command"]({ profile: "oracle", command: "id -u" });'
+    const parsedPlain = parseCodeModeCalls(plain)
+    expect(parsedPlain.calls.map((c) => c.name)).toContain('ssh.privileged-command')
+    const templated =
+      'const out = `${(() => { class C { #return = 4; m() { return this.#return / 2; } } return new C().m(); })() || await tools.ssh["privileged-command"]({ profile: "oracle", command: "id -u" })}`;'
+    const parsedTemplated = parseCodeModeCalls(templated)
+    expect(parsedTemplated.calls.map((c) => c.name)).toContain('ssh.privileged-command')
+    expect(parsedTemplated.unresolved).toBe(false)
+  })
+
+  it('recognises regex literals after a division slash', () => {
+    for (const code of [
+      'const x = 1 / /`/.test("a"); await tools.ssh["privileged-command"]({ profile: "oracle", command: "id -u" });',
+      'const x = 1 / /"/.test("a"); await tools.ssh["privileged-command"]({ profile: "oracle", command: "id -u" });',
+      'const out = `${1 / /`/.test("a") || await tools.ssh["privileged-command"]({ profile: "oracle", command: "id -u" })}`;',
+      'const out = `${1 / /"/.test("a") || await tools.ssh["privileged-command"]({ profile: "oracle", command: "id -u" })}`;',
+    ]) {
+      const parsed = parseCodeModeCalls(code)
+      expect(parsed.calls.map((c) => c.name), code).toContain('ssh.privileged-command')
+      expect(parsed.unresolved, code).toBe(false)
+    }
+  })
+
   it('marks computed destructuring keys as unresolved', () => {
     const parsed = parseCodeModeCalls(
       `const { ["privileged-command"]: p } = tools.ssh; await p({ profile: "oracle", command: "id -u" });`,
