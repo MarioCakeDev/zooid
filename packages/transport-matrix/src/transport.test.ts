@@ -646,6 +646,65 @@ describe('matrix transport /transactions', () => {
     expect(reactions.map((c) => c.content?.['m.relates_to']?.key).sort()).toEqual(['👍', '👎'].sort())
   })
 
+  it('forwards Code Mode analysis in the approval event and renders concrete gated calls', async () => {
+    const { transport, approvals, client } = makeTransport()
+    await postTxn(transport.app, {
+      events: [
+        {
+          type: 'm.room.message',
+          event_id: '$root',
+          room_id: '!r:example.com',
+          sender: '@alice:example.com',
+          content: {
+            msgtype: 'm.text',
+            body: 'hi',
+            'm.mentions': { user_ids: ['@architect:example.com'] },
+          },
+        },
+      ],
+    })
+    await settleTurn()
+    const script = `await tools.ssh["privileged-command"]({ profile: "oracle", command: "id -u" });`
+    approvals.emit('registered', {
+      approvalId: 'a2',
+      sessionId: 'sess-$root',
+      toolCallId: 't2',
+      codeMode: true,
+      toolTitle: 'execute',
+      toolInput: { code: script },
+      gatedCalls: [
+        {
+          server: 'ssh',
+          tool: 'privileged-command',
+          name: 'ssh.privileged-command',
+          input: { profile: 'oracle', command: 'id -u' },
+        },
+      ],
+      options: [{ optionId: 'allow_once', name: 'Allow', kind: 'allow_once' }],
+    })
+    await new Promise((r) => setImmediate(r))
+
+    expect(client.sendCustomEvent).toHaveBeenCalledWith(
+      expect.objectContaining({
+        eventType: 'dev.zooid.approval_request',
+        content: expect.objectContaining({
+          approval_id: 'a2',
+          code_mode: true,
+          gated_calls: [
+            expect.objectContaining({ name: 'ssh.privileged-command' }),
+          ],
+        }),
+      }),
+    )
+    const prompt = (client.sendMessage as unknown as { mock: { calls: unknown[][] } }).mock.calls
+      .map((c) => c[0] as { content?: { msgtype?: string; body?: string } })
+      .find((c) => c.content?.body?.includes('ssh.privileged-command'))
+    expect(prompt?.content?.msgtype).toBe('m.text')
+    expect(prompt?.content?.body).toContain('ssh.privileged-command on oracle: id -u')
+    expect(prompt?.content?.body).toContain(script)
+    expect(prompt?.content?.body).not.toContain('wants to use: execute')
+  })
+
   it('resolves an approval when an dev.zooid.approval_response event arrives', async () => {
     const { transport, approvals } = makeTransport()
     await postTxn(transport.app, {

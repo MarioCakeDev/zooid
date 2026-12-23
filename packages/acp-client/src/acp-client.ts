@@ -24,6 +24,7 @@ import { resolvePreset } from './presets.js'
 import { acpUpdateToAgentEvent, approvalDecisionToPermissionResponse } from './event-mapping.js'
 import { TurnTracker, type TapEvent } from './turn-tracker.js'
 import { AcpSessionWedgeError, classify } from './errors.js'
+import { analyzeCodeModeApproval } from './code-mode.js'
 import type {
   AgentConfig,
   AgentEvent,
@@ -160,6 +161,12 @@ export interface AcpClientOptions {
   }>
   /** Handshake deadlines. See {@link AcpClientTimeouts}. */
   timeouts?: AcpClientTimeouts
+  /**
+   * Nested tool names that require an approval prompt when invoked from Code
+   * Mode's `execute` wrapper. Defaults to ssh-mcp's privileged/destructive
+   * commands; a Code Mode script that calls none of these is auto-allowed.
+   */
+  gatedTools?: readonly string[]
 }
 
 export interface SessionLifecycleEvent {
@@ -1079,6 +1086,34 @@ export class AcpClient {
         const threadId = [...this.lifecycle.keys()].find(
           (key) => this.sessions.get({ threadId: key, agentId })?.sessionId === params.sessionId,
         )
+        const analysis = analyzeCodeModeApproval(
+          tc.title,
+          tc.rawInput,
+          this.options.gatedTools,
+        )
+        // OpenCode only evaluates the top-level Code Mode wrapper (`execute`),
+        // so a script that invokes no gated nested tool must not raise a prompt.
+        // Anything the static scanner cannot resolve still prompts instead of
+        // being auto-allowed.
+        if (
+          analysis.codeMode &&
+          !analysis.unresolved &&
+          analysis.gatedCalls.length === 0
+        ) {
+          const allowOption =
+            params.options.find((o) => o.kind === 'allow_once') ??
+            params.options.find((o) => o.kind === 'allow_always')
+          if (allowOption) {
+            debugLog(
+              agentId,
+              'requestPermission auto-allow (code mode has no gated nested tool)',
+            )
+            return approvalDecisionToPermissionResponse({
+              decision: 'allow',
+              optionId: allowOption.optionId,
+            })
+          }
+        }
         if (threadId) this.setHumanRequestPending(threadId, true)
         let cancel!: () => void
         const cancelled = new Promise<ApprovalDecision>((resolve) => {
@@ -1088,19 +1123,24 @@ export class AcpClient {
         pending.add(cancel)
         this.permissionCancels.set(params.sessionId, pending)
         try {
+          const request: ApprovalRequest = {
+            sessionId: params.sessionId,
+            toolCallId: tc.toolCallId,
+            toolKind: tc.kind,
+            toolTitle: tc.title,
+            toolInput: tc.rawInput,
+            options: params.options.map((o) => ({
+              optionId: o.optionId,
+              name: o.name,
+              kind: o.kind,
+            })),
+          }
+          if (analysis.codeMode) {
+            request.codeMode = true
+            if (analysis.gatedCalls.length > 0) request.gatedCalls = analysis.gatedCalls
+          }
           const decision = await Promise.race([
-            this.options.onApprovalRequest({
-              sessionId: params.sessionId,
-              toolCallId: tc.toolCallId,
-              toolKind: tc.kind,
-              toolTitle: tc.title,
-              toolInput: tc.rawInput,
-              options: params.options.map((o) => ({
-                optionId: o.optionId,
-                name: o.name,
-                kind: o.kind,
-              })),
-            }),
+            this.options.onApprovalRequest(request),
             cancelled,
           ])
           debugLog(agentId, 'requestPermission ←', decision)

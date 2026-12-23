@@ -1,0 +1,183 @@
+import { describe, it, expect } from 'vitest'
+import {
+  DEFAULT_GATED_TOOLS,
+  analyzeCodeModeApproval,
+  normalizeToolName,
+  parseCodeModeCalls,
+} from './code-mode.js'
+
+describe('parseCodeModeCalls', () => {
+  it('extracts concrete ssh calls and their literal arguments from a Code Mode script', () => {
+    const code = `
+      const out = {};
+      const tr = async (k, fn) => { try { out[k] = await fn(); } catch (e) { out[k] = String(e); } };
+      await tr("uid", () => tools.ssh["privileged-command"]({ profile: "oracle", command: "id -u" }));
+      await tr("run", () => tools.ssh["run-command"]({ profile: "coolify", command: "docker ps" }));
+      return out;
+    `
+    const parsed = parseCodeModeCalls(code)
+    expect(parsed.unresolved).toBe(false)
+    expect(parsed.calls).toEqual([
+      {
+        server: 'ssh',
+        tool: 'privileged-command',
+        name: 'ssh.privileged-command',
+        input: { profile: 'oracle', command: 'id -u' },
+        rawArgs: '{ profile: "oracle", command: "id -u" }',
+      },
+      {
+        server: 'ssh',
+        tool: 'run-command',
+        name: 'ssh.run-command',
+        input: { profile: 'coolify', command: 'docker ps' },
+        rawArgs: '{ profile: "coolify", command: "docker ps" }',
+      },
+    ])
+  })
+
+  it('extracts dot-access, bracket-access and namespaced tools', () => {
+    const code = `
+      const a = tools.github.search_code({ query: "repo:MarioCakeDev/zooid approval" });
+      const b = tools["image"]["present_image"]({ path: "/workspace/x.png" });
+      const c = tools.ssh["sftp-upload-file"]({ profile: "coolify", localPath: "/tmp/a", remotePath: "/tmp/a" });
+    `
+    const parsed = parseCodeModeCalls(code)
+    expect(parsed.unresolved).toBe(false)
+    expect(parsed.calls.map((c) => c.name)).toEqual([
+      'github.search_code',
+      'image.present_image',
+      'ssh.sftp-upload-file',
+    ])
+    expect(parsed.calls[0]!.input).toEqual({ query: 'repo:MarioCakeDev/zooid approval' })
+    expect(parsed.calls[2]!.input).toEqual({
+      profile: 'coolify',
+      localPath: '/tmp/a',
+      remotePath: '/tmp/a',
+    })
+  })
+
+  it('decodes escapes, single quotes and simple template literals', () => {
+    const code = [
+      `tools.ssh["privileged-command"]({ profile: 'oracle', command: "echo \\"hi\\"\\nls" });`,
+      'tools.github.search_code({ query: `no interpolation here` });',
+    ].join('\n')
+    const parsed = parseCodeModeCalls(code)
+    expect(parsed.calls[0]!.input).toEqual({ profile: 'oracle', command: 'echo "hi"\nls' })
+    expect(parsed.calls[1]!.input).toEqual({ query: 'no interpolation here' })
+  })
+
+  it('follows simple namespace and tool aliases', () => {
+    const code = `
+      const ssh = tools.ssh;
+      const priv = tools.ssh["privileged-command"];
+      await ssh["run-command"]({ profile: "oracle", command: "uptime" });
+      await priv({ profile: "oracle", command: "id -u" });
+    `
+    const parsed = parseCodeModeCalls(code)
+    expect(parsed.unresolved).toBe(false)
+    expect(parsed.calls.map((c) => c.name)).toEqual([
+      'ssh.run-command',
+      'ssh.privileged-command',
+    ])
+  })
+
+  it('does not treat tool names inside strings, comments or regexes as calls', () => {
+    const code = `
+      // tools.ssh["privileged-command"]({ profile: "oracle", command: "id -u" })
+      /* tools.ssh["destructive-command"]({ profile: "oracle", command: "rm -rf /" }) */
+      const text = 'tools.ssh["privileged-command"]({ command: "id -u" })';
+      const re = /tools\\.ssh\\["privileged-command"\\]/;
+      return text + re.source;
+    `
+    const parsed = parseCodeModeCalls(code)
+    expect(parsed.calls).toEqual([])
+    expect(parsed.unresolved).toBe(false)
+  })
+
+  it('keeps raw args when the argument list is not a literal object', () => {
+    const code = `tools.ssh["privileged-command"](opts);`
+    const parsed = parseCodeModeCalls(code)
+    expect(parsed.unresolved).toBe(false)
+    expect(parsed.calls).toEqual([
+      {
+        server: 'ssh',
+        tool: 'privileged-command',
+        name: 'ssh.privileged-command',
+        rawArgs: 'opts',
+      },
+    ])
+  })
+
+  it('marks a dynamic tool reference as unresolved instead of guessing', () => {
+    const code = `
+      const tool = "privileged-command";
+      await tools.ssh[tool]({ profile: "oracle", command: "id -u" });
+    `
+    const parsed = parseCodeModeCalls(code)
+    expect(parsed.unresolved).toBe(true)
+  })
+
+  it('marks a bare tools value as unresolved', () => {
+    const parsed = parseCodeModeCalls(`const t = tools; await t.ssh["privileged-command"]({});`)
+    expect(parsed.unresolved).toBe(true)
+  })
+
+  it('marks a tool reference not immediately invoked (e.g. .call) as unresolved', () => {
+    const parsed = parseCodeModeCalls(
+      `await tools.ssh["privileged-command"].call(null, { profile: "oracle", command: "id -u" });`,
+    )
+    expect(parsed.unresolved).toBe(true)
+  })
+})
+
+describe('analyzeCodeModeApproval', () => {
+  it('is inactive for non-Code-Mode tool calls', () => {
+    expect(
+      analyzeCodeModeApproval('bash', { command: 'tools.ssh["privileged-command"]({})' }),
+    ).toEqual({ codeMode: false, calls: [], gatedCalls: [], unresolved: false })
+  })
+
+  it('is inactive for an execute-shaped request without a code string', () => {
+    expect(analyzeCodeModeApproval('execute', { command: 'ls' })).toEqual({
+      codeMode: false,
+      calls: [],
+      gatedCalls: [],
+      unresolved: false,
+    })
+  })
+
+  it('finds gated ssh calls inside execute', () => {
+    const code = `
+      await tools.ssh["privileged-command"]({ profile: "oracle", command: "id -u" });
+      await tools.ssh["run-command"]({ profile: "oracle", command: "uptime" });
+    `
+    const analysis = analyzeCodeModeApproval('execute', { code })
+    expect(analysis.codeMode).toBe(true)
+    expect(analysis.unresolved).toBe(false)
+    expect(analysis.calls.map((c) => c.name)).toEqual([
+      'ssh.privileged-command',
+      'ssh.run-command',
+    ])
+    expect(analysis.gatedCalls.map((c) => c.name)).toEqual(['ssh.privileged-command'])
+  })
+
+  it('treats a script with only ungated nested calls as gated-free', () => {
+    const code = `await tools.github.search_code({ query: "x" }); await tools.ssh["run-command"]({ profile: "oracle", command: "uptime" });`
+    const analysis = analyzeCodeModeApproval('execute', { code })
+    expect(analysis.codeMode).toBe(true)
+    expect(analysis.unresolved).toBe(false)
+    expect(analysis.gatedCalls).toEqual([])
+  })
+
+  it('matches an explicit gated-tools policy across name spellings', () => {
+    expect(normalizeToolName('ssh.privileged-command')).toBe('ssh_privileged_command')
+    expect(normalizeToolName('ssh_privileged-command')).toBe('ssh_privileged_command')
+    const analysis = analyzeCodeModeApproval(
+      'execute',
+      { code: `tools.ssh["destructive-command"]({ profile: "oracle", command: "rm -rf /tmp/x" })` },
+      DEFAULT_GATED_TOOLS,
+    )
+    expect(analysis.gatedCalls).toHaveLength(1)
+    expect(analysis.gatedCalls[0]!.name).toBe('ssh.destructive-command')
+  })
+})

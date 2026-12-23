@@ -81,6 +81,20 @@ Modules:
 - `packages/transport-matrix/src/transport.ts` — correlation maps
   (`approvalByEvent` / `approvalMeta`), `handleApprovalReaction`,
   `maybeHandleApprovalMessage`, `postApprovalNotice`.
+- `packages/acp-client/src/code-mode.ts` (+ `.test.ts`, `.permission.test.ts`) —
+  Code Mode approval analysis: parses nested `tools.<server>.<tool>` calls out of
+  the `execute` script, auto-allows a script with no gated nested call (and never
+  auto-allows an unresolved/dynamic script), and exposes the gated calls on
+  `ApprovalRequest`. Default gated tools are ssh-mcp's privileged/destructive
+  commands; per-agent `code_mode_gated_tools` overrides the policy.
+- `packages/transport-matrix/src/event-encoders.ts` (+ `.test.ts`) — the approval
+  prompt renders the concrete action and full payload: ssh profile + full
+  command, write/edit path + diff/content preview, read/grep path/pattern,
+  generic tool input, and for Code Mode the gated nested call(s) plus the full
+  script in a fenced block (no 160/1800-char glance clamp; only a Matrix
+  event-size safety cap with an explicit truncation marker).
+- `packages/core/src/approval-correlator.ts` — forwards `codeMode` / `gatedCalls`
+  to Matrix; `packages/core/src/config.ts` parses `code_mode_gated_tools`.
 - `packages/core/src/approval-correlator.ts` — `resolveById` / `get` and a
   `'resolved'` event so transports can drop correlation state.
 

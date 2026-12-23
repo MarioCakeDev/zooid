@@ -1,0 +1,163 @@
+import { describe, it, expect, vi } from 'vitest'
+import { AcpClient } from './acp-client.js'
+import type { ApprovalRequest } from './types.js'
+
+function makeClient(onApprovalRequest = vi.fn(async () => ({ decision: 'cancel' as const }))) {
+  const client = new AcpClient({
+    agent: { id: 'dev', command: 'noop' },
+    onEvent: () => {},
+    onApprovalRequest,
+  })
+  const callbacks = (
+    client as unknown as {
+      buildClient: () => {
+        requestPermission: (value: unknown) => Promise<{
+          outcome: { outcome: string; optionId?: string }
+        }>
+      }
+    }
+  ).buildClient()
+  return { client, callbacks, onApprovalRequest }
+}
+
+const options = [
+  { optionId: 'allow-once', name: 'Allow once', kind: 'allow_once' },
+  { optionId: 'allow-always', name: 'Allow always', kind: 'allow_always' },
+  { optionId: 'reject-once', name: 'Reject once', kind: 'reject_once' },
+]
+
+describe('Code Mode permission interception', () => {
+  it('auto-allows an execute call whose script contains no gated nested tool', async () => {
+    const onApprovalRequest = vi.fn(async () => ({ decision: 'cancel' as const }))
+    const { callbacks } = makeClient(onApprovalRequest)
+    const res = await callbacks.requestPermission({
+      sessionId: 's1',
+      toolCall: {
+        toolCallId: 'tc1',
+        title: 'execute',
+        rawInput: {
+          code: `
+            const r = await tools.ssh["run-command"]({ profile: "oracle", command: "uptime" });
+            await tools.github.search_code({ query: "x" });
+            return r;
+          `,
+        },
+      },
+      options,
+    })
+    expect(res).toEqual({ outcome: { outcome: 'selected', optionId: 'allow-once' } })
+    expect(onApprovalRequest).not.toHaveBeenCalled()
+  })
+
+  it('asks for approval when the script invokes a gated nested ssh call, naming it', async () => {
+    let seen: ApprovalRequest | undefined
+    const onApprovalRequest = vi.fn(async (req: ApprovalRequest) => {
+      seen = req
+      return { decision: 'allow' as const, optionId: 'allow-once' }
+    })
+    const { callbacks } = makeClient(onApprovalRequest)
+    const rawCode = `await tools.ssh["privileged-command"]({ profile: "oracle", command: "id -u" });`
+    const res = await callbacks.requestPermission({
+      sessionId: 's1',
+      toolCall: {
+        toolCallId: 'tc1',
+        title: 'execute',
+        rawInput: { code: rawCode },
+      },
+      options,
+    })
+    expect(res).toEqual({ outcome: { outcome: 'selected', optionId: 'allow-once' } })
+    expect(onApprovalRequest).toHaveBeenCalledTimes(1)
+    expect(seen?.codeMode).toBe(true)
+    expect(seen?.gatedCalls).toEqual([
+      {
+        server: 'ssh',
+        tool: 'privileged-command',
+        name: 'ssh.privileged-command',
+        input: { profile: 'oracle', command: 'id -u' },
+        rawArgs: '{ profile: "oracle", command: "id -u" }',
+      },
+    ])
+  })
+
+  it('does not auto-allow a script with a dynamic tool reference', async () => {
+    const onApprovalRequest = vi.fn(async () => ({ decision: 'cancel' as const }))
+    const { callbacks } = makeClient(onApprovalRequest)
+    await callbacks.requestPermission({
+      sessionId: 's1',
+      toolCall: {
+        toolCallId: 'tc1',
+        title: 'execute',
+        rawInput: {
+          code: `const name = "privileged-command"; await tools.ssh[name]({ profile: "oracle", command: "id -u" });`,
+        },
+      },
+      options,
+    })
+    expect(onApprovalRequest).toHaveBeenCalledTimes(1)
+    expect(onApprovalRequest).toHaveBeenCalledWith(
+      expect.objectContaining({ codeMode: true }),
+    )
+  })
+
+  it('leaves non-Code-Mode approvals untouched', async () => {
+    let seen: ApprovalRequest | undefined
+    const onApprovalRequest = vi.fn(async (req: ApprovalRequest) => {
+      seen = req
+      return { decision: 'cancel' as const }
+    })
+    const { callbacks } = makeClient(onApprovalRequest)
+    await callbacks.requestPermission({
+      sessionId: 's1',
+      toolCall: {
+        toolCallId: 'tc1',
+        title: 'bash',
+        kind: 'execute',
+        rawInput: { command: 'ls' },
+      },
+      options,
+    })
+    expect(onApprovalRequest).toHaveBeenCalledTimes(1)
+    expect(seen).toMatchObject({
+      toolTitle: 'bash',
+      toolKind: 'execute',
+      toolInput: { command: 'ls' },
+    })
+    expect(seen?.codeMode).toBeUndefined()
+  })
+
+  it('honours a per-agent gatedTools override', async () => {
+    const onApprovalRequest = vi.fn(async () => ({ decision: 'cancel' as const }))
+    const client = new AcpClient({
+      agent: { id: 'dev', command: 'noop' },
+      onEvent: () => {},
+      onApprovalRequest,
+      gatedTools: ['github.search_code'],
+    })
+    const callbacks = (
+      client as unknown as {
+        buildClient: () => { requestPermission: (value: unknown) => Promise<unknown> }
+      }
+    ).buildClient()
+    await callbacks.requestPermission({
+      sessionId: 's1',
+      toolCall: {
+        toolCallId: 'tc1',
+        title: 'execute',
+        rawInput: { code: `tools.github.search_code({ query: "x" })` },
+      },
+      options,
+    })
+    expect(onApprovalRequest).toHaveBeenCalledWith(
+      expect.objectContaining({
+        codeMode: true,
+        gatedCalls: [
+          expect.objectContaining({
+            name: 'github.search_code',
+            input: { query: 'x' },
+          }),
+        ],
+      }),
+    )
+  })
+})
