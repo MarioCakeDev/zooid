@@ -168,6 +168,19 @@ export interface PlanEvent {
   entries: PlanEntry[]
 }
 
+export interface ApprovalToolCall {
+  /** MCP server/namespace the nested call targets (`ssh`, `github`, …). */
+  server: string
+  /** Tool name within that server (`privileged-command`, `search_code`, …). */
+  tool: string
+  /** Qualified display name (`ssh.privileged-command`). */
+  name: string
+  /** Literal arguments parsed from the call site, when available. */
+  input?: unknown
+  /** Raw argument source when it could not be parsed into `input`. */
+  rawArgs?: string
+}
+
 export interface ApprovalRequest {
   sessionId: string
   toolCallId: string
@@ -177,6 +190,16 @@ export interface ApprovalRequest {
   toolTitle?: string
   /** Raw structured tool input, shape varies by kind. */
   toolInput?: unknown
+  /**
+   * True when this request is a Code Mode (`execute`/`code`) wrapper call whose
+   * script was inspected by the daemon. See `code-mode.ts`.
+   */
+  codeMode?: boolean
+  /**
+   * Concrete gated nested calls found inside a Code Mode script; the approval
+   * prompt names these instead of only the wrapper tool.
+   */
+  gatedCalls?: ApprovalToolCall[]
   options: Array<{ optionId: string; name: string; kind: string }>
 }
 

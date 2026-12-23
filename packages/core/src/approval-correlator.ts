@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto'
 import type {
   ApprovalDecision,
   ApprovalRequest,
+  ApprovalToolCall,
 } from '@zooid/acp-client'
 
 export interface RegisteredApproval {
@@ -13,6 +14,10 @@ export interface RegisteredApproval {
   toolKind?: string
   toolTitle?: string
   toolInput?: unknown
+  /** True when this approval wraps a Code Mode (`execute`) request. */
+  codeMode?: boolean
+  /** Concrete gated nested calls found in the Code Mode script. */
+  gatedCalls?: ApprovalToolCall[]
   options: ApprovalRequest['options']
   decisionPromise: Promise<ApprovalDecision>
 }
@@ -62,6 +67,8 @@ export class ApprovalCorrelator extends EventEmitter {
       toolKind: req.toolKind,
       toolTitle: req.toolTitle,
       toolInput: req.toolInput,
+      ...(req.codeMode !== undefined ? { codeMode: req.codeMode } : {}),
+      ...(req.gatedCalls !== undefined ? { gatedCalls: req.gatedCalls } : {}),
       options: req.options,
       decisionPromise,
       resolve,
@@ -162,6 +169,8 @@ export class ApprovalCorrelator extends EventEmitter {
       toolKind: entry.toolKind,
       toolTitle: entry.toolTitle,
       toolInput: entry.toolInput,
+      ...(entry.codeMode !== undefined ? { codeMode: entry.codeMode } : {}),
+      ...(entry.gatedCalls !== undefined ? { gatedCalls: entry.gatedCalls } : {}),
       options: entry.options,
       decisionPromise: entry.decisionPromise,
     }

@@ -30,6 +30,7 @@ import {
   DIFF_PARAM_KEYS,
   type TurnToolEntry,
 } from './event-encoders.js'
+import { boundApprovalContent } from './approval-content.js'
 
 describe('toToolCallBody', () => {
   it('maps required + optional fields with snake_case keys', () => {
@@ -480,25 +481,209 @@ describe('toActivityNoticeBody', () => {
     ).toBe('🔐 dev wants to edit: /workspace/src/x.ts — react 👍/👎')
   })
 
-  it('falls back to the tool title when the input carries no command or path', () => {
-    expect(
-      toActivityNoticeBody(
-        'dev.zooid.approval_request',
-        { tool_title: 'git push', tool_input: { ref: 'main' } },
-        'architect',
-      ),
-    ).toBe('🔐 architect wants to use: git push — react 👍/👎')
-  })
-
-  it('clamps a long approval command so the notice stays glanceable', () => {
+  it('names the ssh profile and the full shell command', () => {
     const body = toActivityNoticeBody(
       'dev.zooid.approval_request',
-      { tool_kind: 'execute', tool_input: { command: 'x'.repeat(500) } },
+      {
+        tool_kind: 'execute',
+        tool_title: 'ssh_privileged-command',
+        tool_input: { profile: 'oracle', command: 'docker exec coolify psql -c "select 1"' },
+      },
+      'infra',
+    )
+    expect(body).toBe(
+      '🔐 infra wants to run: ssh.privileged-command on oracle: docker exec coolify psql -c "select 1" — react 👍/👎',
+    )
+  })
+
+  it('puts a multiline ssh command in a fenced block instead of collapsing it', () => {
+    const command = 'set -e\ncd /app\necho done'
+    const body = toActivityNoticeBody(
+      'dev.zooid.approval_request',
+      {
+        tool_title: 'ssh_privileged-command',
+        tool_input: { profile: 'oracle', command },
+      },
+      'infra',
+    )
+    expect(body).toContain('🔐 infra wants to run: ssh.privileged-command on oracle — react 👍/👎')
+    expect(body).toContain('```sh\nset -e\ncd /app\necho done\n```')
+  })
+
+  it('falls back to the tool title and shows its input when there is no command or path', () => {
+    const body = toActivityNoticeBody(
+      'dev.zooid.approval_request',
+      { tool_title: 'git push', tool_input: { ref: 'main' } },
+      'architect',
+    )
+    expect(body).toContain('🔐 architect wants to use: git push — react 👍/👎')
+    expect(body).toContain('"ref": "main"')
+  })
+
+  it('does not clamp a long approval command to the old 160-char glance cap', () => {
+    const command = 'x'.repeat(3000)
+    const body = toActivityNoticeBody(
+      'dev.zooid.approval_request',
+      { tool_kind: 'execute', tool_title: 'ssh_privileged-command', tool_input: { profile: 'oracle', command } },
       'dev',
     )
     expect(body).toBeDefined()
-    expect(body!.length).toBeLessThanOrEqual(400)
-    expect(body!.endsWith('… — react 👍/👎')).toBe(true)
+    expect(body).toContain(command)
+    expect(body).not.toContain('[truncated')
+  })
+
+  it('shows a write/edit path and a unified diff or content preview', () => {
+    const withDiff = toActivityNoticeBody(
+      'dev.zooid.approval_request',
+      {
+        tool_kind: 'edit',
+        tool_title: 'edit',
+        tool_input: { filepath: '/workspace/src/x.ts', oldString: 'const a = 1', newString: 'const a = 2' },
+      },
+      'dev',
+    )
+    expect(withDiff).toContain('🔐 dev wants to edit: /workspace/src/x.ts — react 👍/👎')
+    expect(withDiff).toContain('-const a = 1')
+    expect(withDiff).toContain('+const a = 2')
+
+    const withPreview = toActivityNoticeBody(
+      'dev.zooid.approval_request',
+      {
+        tool_kind: 'edit',
+        tool_title: 'edit',
+        tool_input: { filepath: '/workspace/src/x.ts', content: 'line one\nline two' },
+      },
+      'dev',
+    )
+    expect(withPreview).toContain('🔐 dev wants to edit: /workspace/src/x.ts — react 👍/👎')
+    expect(withPreview).toContain('line one\nline two')
+  })
+
+  it('names the path/pattern a read or grep call acts on', () => {
+    expect(
+      toActivityNoticeBody(
+        'dev.zooid.approval_request',
+        { tool_kind: 'read', tool_title: 'read', tool_input: { filePath: '/workspace/AGENTS.md' } },
+        'dev',
+      ),
+    ).toBe('🔐 dev wants to read: /workspace/AGENTS.md — react 👍/👎')
+
+    expect(
+      toActivityNoticeBody(
+        'dev.zooid.approval_request',
+        {
+          tool_kind: 'search',
+          tool_title: 'grep',
+          tool_input: { pattern: 'privileged-command', path: 'src/' },
+        },
+        'infra',
+      ),
+    ).toBe('🔐 infra wants to grep: privileged-command in src/ — react 👍/👎')
+  })
+
+  it('renders a Code Mode approval with the concrete gated call and the full script', () => {
+    const script = [
+      'const out = {};',
+      'out.uid = await tools.ssh["privileged-command"]({ profile: "oracle", command: "id -u" });',
+      'out.list = await tools.ssh["run-command"]({ profile: "oracle", command: "uptime" });',
+      'return out;',
+    ].join('\n')
+    const body = toActivityNoticeBody(
+      'dev.zooid.approval_request',
+      {
+        code_mode: true,
+        tool_title: 'execute',
+        tool_input: { code: script },
+        gated_calls: [
+          {
+            server: 'ssh',
+            tool: 'privileged-command',
+            name: 'ssh.privileged-command',
+            input: { profile: 'oracle', command: 'id -u' },
+          },
+        ],
+      },
+      'infra',
+    )
+    expect(body).toContain('🔐 infra wants to run: ssh.privileged-command on oracle: id -u — react 👍/👎')
+    expect(body).not.toContain('wants to use: execute')
+    expect(body).toContain('Code Mode script:')
+    expect(body).toContain(script)
+  })
+
+  it('renders the whole Code Mode script when no gated nested call was identified', () => {
+    const script = `const long = "${'y'.repeat(3000)}";\nreturn tools.ghost.run({ x: 1 });`
+    const body = toActivityNoticeBody(
+      'dev.zooid.approval_request',
+      { code_mode: true, tool_title: 'execute', tool_input: { code: script } },
+      'infra',
+    )
+    expect(body).toContain('Code Mode script:')
+    expect(body).toContain(script)
+    expect(body).not.toContain('[truncated')
+  })
+
+  it('shows the full gated-call count and omitted marker when bounded content trims calls', () => {
+    const bounded = boundApprovalContent({
+      code_mode: true,
+      tool_title: 'execute',
+      tool_input: { code: 'await Promise.all(calls)' },
+      gated_calls: Array.from({ length: 1000 }, (_, index) => ({
+        server: 'ssh',
+        tool: 'privileged-command',
+        name: 'ssh.privileged-command',
+        input: { profile: `host-${index}`, command: 'x'.repeat(40) },
+      })),
+    })
+    const body = toActivityNoticeBody('dev.zooid.approval_request', bounded, 'infra')
+    expect(body).toContain('wants to run 1000 gated calls')
+    expect(body).toContain('more gated calls omitted by the Matrix approval event size limit')
+    expect(body).not.toContain('wants to run 250 gated calls')
+  })
+
+  it('does not treat a title-less tool with a code input as Code Mode', () => {
+    const body = toActivityNoticeBody(
+      'dev.zooid.approval_request',
+      { tool_kind: 'other', tool_input: { code: 'print(1)' } },
+      'dev',
+    )
+    expect(body).toContain('🔐 dev wants to use: other — react 👍/👎')
+    expect(body).not.toContain('Code Mode script:')
+  })
+
+  it('lists each gated call when several are invoked in one script', () => {
+    const script = [
+      'await tools.ssh["privileged-command"]({ profile: "oracle", command: "id -u" });',
+      'await tools.ssh["destructive-command"]({ profile: "oracle", command: "rm -rf /tmp/x" });',
+    ].join('\n')
+    const body = toActivityNoticeBody(
+      'dev.zooid.approval_request',
+      {
+        code_mode: true,
+        tool_title: 'execute',
+        tool_input: { code: script },
+        gated_calls: [
+          { name: 'ssh.privileged-command', input: { profile: 'oracle', command: 'id -u' } },
+          { name: 'ssh.destructive-command', input: { profile: 'oracle', command: 'rm -rf /tmp/x' } },
+        ],
+      },
+      'infra',
+    )
+    expect(body).toContain('🔐 infra wants to run 2 gated calls: ssh.privileged-command on oracle, ssh.destructive-command on oracle — react 👍/👎')
+    expect(body).toContain('id -u')
+    expect(body).toContain('rm -rf /tmp/x')
+    expect(body).toContain(script)
+  })
+
+  it('caps an extreme payload with an explicit marker instead of a silent truncation', () => {
+    const script = `// ${'z'.repeat(60_000)}`
+    const body = toActivityNoticeBody(
+      'dev.zooid.approval_request',
+      { code_mode: true, tool_title: 'execute', tool_input: { code: script } },
+      'infra',
+    )
+    expect(body).toContain('[truncated:')
+    expect(Buffer.byteLength(body!, 'utf8')).toBeLessThanOrEqual(50_000)
   })
 
   it('mirrors an error, reusing its body (a stock client cannot render the custom event)', () => {

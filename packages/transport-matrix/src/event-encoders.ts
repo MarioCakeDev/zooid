@@ -222,29 +222,342 @@ export const TURN_MIRROR_MARKER = 'dev.zooid.mirror'
  * `body` is a push-notification preview, not timeline content), and the
  * `dev.zooid.workforce` state event.
  */
-/** Cap the rendered approval action so a big command / file path stays glanceable. */
-const APPROVAL_ACTION_MAX = 160
-
 /**
- * What an approval would do, in one glanceable verb + detail: the `command` for
- * a shell tool, the `filepath` for a write/edit, else the tool title. `toolKind`
- * picks the verb when the input itself is opaque.
+ * Full command / Code Mode script sizes. These caps exist only so an extreme
+ * payload cannot exceed Matrix's event size limit (64 KiB by default) — they
+ * are not glanceability caps. The old 160/1800-char limits hid the very command
+ * or script the owner was being asked to approve.
  */
-function approvalAction(content: Record<string, unknown>): { verb: string; detail: string } {
-  const kind = nonEmptyString(content.tool_kind)
-  const title = nonEmptyString(content.tool_title)
-  const command = inputString(content.tool_input, 'command')
-  if (command) return { verb: 'run', detail: clamp(command, APPROVAL_ACTION_MAX) }
-  const filepath =
-    inputString(content.tool_input, 'filepath') ??
-    inputString(content.tool_input, 'file_path') ??
-    inputString(content.tool_input, 'path')
-  if (filepath) {
-    return { verb: kind === 'write' ? 'write' : 'edit', detail: clamp(filepath, APPROVAL_ACTION_MAX) }
+const APPROVAL_PAYLOAD_MAX_BYTES = 40_000
+const APPROVAL_ARGS_MAX_BYTES = 4_000
+const APPROVAL_PREVIEW_MAX_BYTES = 2_000
+const APPROVAL_BODY_MAX_BYTES = 50_000
+
+function byteLengthOf(text: string): number {
+  return Buffer.byteLength(text, 'utf8')
+}
+
+/** Truncate by UTF-8 bytes, preserving codepoints and saying how much was cut. */
+function capTextBytes(text: string, maxBytes: number): string {
+  if (byteLengthOf(text) <= maxBytes) return text
+  const markerBudget = 140
+  const budget = Math.max(0, maxBytes - markerBudget)
+  let lo = 0
+  let hi = text.length
+  while (lo < hi) {
+    const mid = Math.ceil((lo + hi) / 2)
+    if (byteLengthOf(text.slice(0, mid)) <= budget) lo = mid
+    else hi = mid - 1
   }
-  const verb =
-    kind === 'execute' ? 'run' : kind === 'write' ? 'write' : kind === 'edit' ? 'edit' : 'use'
-  return { verb, detail: clamp(title ?? kind ?? 'a tool call', APPROVAL_ACTION_MAX) }
+  let cut = lo
+  // Do not split a surrogate pair.
+  if (cut > 0 && /[\uD800-\uDBFF]/.test(text[cut - 1]!)) cut--
+  const omitted = text.length - cut
+  return `${text.slice(0, cut)}\n… [truncated: ${omitted} of ${text.length} characters omitted]`
+}
+
+/** Fence a block with a backtick run longer than any backtick run inside it. */
+function fencedBlock(text: string, language?: string): string {
+  const runs = text.match(/`+/g) ?? []
+  const longest = runs.reduce((max, run) => Math.max(max, run.length), 0)
+  const fence = '`'.repeat(Math.max(3, longest + 1))
+  return `${fence}${language ?? ''}\n${text}\n${fence}`
+}
+
+function prettyJson(value: unknown): string {
+  try {
+    return JSON.stringify(value, null, 2) ?? String(value)
+  } catch {
+    return String(value)
+  }
+}
+
+/** Render `ssh_privileged-command` as `ssh.privileged-command` for readability. */
+function displayToolName(title: string): string {
+  const m = title.match(/^ssh[_.-](.+)$/i)
+  return m ? `ssh.${m[1]}` : title
+}
+
+const SEARCH_TOOL_HEADS: ReadonlySet<string> = new Set([
+  'grep',
+  'ripgrep',
+  'search',
+  'find',
+  'glob',
+])
+const READ_TOOL_HEADS: ReadonlySet<string> = new Set([
+  'read',
+  'view',
+  'open',
+  'cat',
+  'read_file',
+  'readfile',
+])
+const WRITE_TOOL_HEADS: ReadonlySet<string> = new Set(['write', 'create', 'write_file', 'writefile'])
+const EDIT_TOOL_HEADS: ReadonlySet<string> = new Set([
+  'edit',
+  'patch',
+  'apply',
+  'multiedit',
+  'replace',
+  'update',
+  'edit_file',
+  'editfile',
+])
+
+function isFileTool(title: string, kind: string | undefined): boolean {
+  const head = toolHead(title)
+  if (head === 'ssh' || /^ssh[_.-]/i.test(title)) return false
+  if (SEARCH_TOOL_HEADS.has(head)) return false
+  if (kind === 'read' || kind === 'edit' || kind === 'write') return true
+  return (
+    READ_TOOL_HEADS.has(head) ||
+    WRITE_TOOL_HEADS.has(head) ||
+    EDIT_TOOL_HEADS.has(head)
+  )
+}
+
+function pathToolVerb(title: string, kind: string | undefined): 'read' | 'write' | 'edit' {
+  const head = toolHead(title)
+  if (kind === 'read' || READ_TOOL_HEADS.has(head)) return 'read'
+  if (kind === 'write' || WRITE_TOOL_HEADS.has(head)) return 'write'
+  return 'edit'
+}
+
+function genericVerb(title: string, kind: string | undefined): string {
+  const head = toolHead(title)
+  const k = kind?.toLowerCase()
+  if (k === 'execute' || head === 'bash' || head === 'shell' || head === 'ssh' || head === 'exec' || head === 'terminal' || head === 'run') {
+    return 'run'
+  }
+  if (k === 'edit' || EDIT_TOOL_HEADS.has(head)) return 'edit'
+  if (k === 'write' || WRITE_TOOL_HEADS.has(head)) return 'write'
+  if (k === 'read' || READ_TOOL_HEADS.has(head)) return 'read'
+  if (k === 'fetch' || head === 'webfetch' || head === 'fetch') return 'fetch'
+  return 'use'
+}
+
+function searchVerb(title: string): string {
+  const head = toolHead(title)
+  if (head === 'glob') return 'glob'
+  if (head === 'grep' || head === 'ripgrep') return 'grep'
+  return 'search'
+}
+
+function nestedVerb(call: { name: string; command?: string }): string {
+  if (call.command) return 'run'
+  const tail = call.name.split('.').pop() ?? call.name
+  const label = `${tail} ${call.name}`
+  const head = toolHead(label)
+  if (WRITE_TOOL_HEADS.has(head)) return 'write'
+  if (EDIT_TOOL_HEADS.has(head)) return 'edit'
+  if (READ_TOOL_HEADS.has(head)) return 'read'
+  if (call.name.startsWith('ssh.')) return 'run'
+  return 'use'
+}
+
+/** Render a tool input value as a fenced JSON/code block when there is something to show. */
+function describeInputValue(value: unknown, maxBytes: number, language?: string): string | undefined {
+  if (value === undefined || value === null) return undefined
+  let text: string | undefined
+  if (typeof value === 'string') text = value
+  else text = prettyJson(value)
+  if (!text || !text.trim()) return undefined
+  return fencedBlock(capTextBytes(text, maxBytes), language)
+}
+
+/** Short content preview for a write/edit whose diff is not available. */
+function editPreviewText(input: Record<string, unknown> | undefined): string | undefined {
+  if (!input) return undefined
+  for (const field of ['content', 'newString', 'new_string', 'newText', 'new_text', 'text']) {
+    const value = input[field]
+    if (typeof value === 'string' && value.length > 0) {
+      return capTextBytes(value, APPROVAL_PREVIEW_MAX_BYTES)
+    }
+  }
+  return undefined
+}
+
+interface GatedCallView {
+  name: string
+  profile?: string
+  command?: string
+  input?: Record<string, unknown>
+  rawArgs?: string
+}
+
+function readGatedCalls(content: Record<string, unknown>): GatedCallView[] {
+  const list = content.gated_calls
+  if (!Array.isArray(list)) return []
+  const out: GatedCallView[] = []
+  for (const item of list) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue
+    const rec = item as Record<string, unknown>
+    let name = nonEmptyString(rec.name)
+    if (!name) {
+      const server = nonEmptyString(rec.server)
+      const tool = nonEmptyString(rec.tool)
+      if (server && tool) name = `${server}.${tool}`
+      else if (tool) name = tool
+    }
+    if (!name) continue
+    const input =
+      rec.input && typeof rec.input === 'object' && !Array.isArray(rec.input)
+        ? (rec.input as Record<string, unknown>)
+        : undefined
+    out.push({
+      name: displayToolName(name),
+      profile: input ? firstString(input, RAW_INPUT_MACHINE_KEYS) : undefined,
+      command: input ? firstString(input, RAW_INPUT_COMMAND_KEYS) : undefined,
+      input,
+      rawArgs: nonEmptyString(rec.rawArgs),
+    })
+  }
+  return out
+}
+
+function renderGatedCallDetails(call: GatedCallView): string | undefined {
+  if (call.command) {
+    return fencedBlock(capTextBytes(call.command, APPROVAL_PAYLOAD_MAX_BYTES), 'sh')
+  }
+  if (call.input) return describeInputValue(call.input, APPROVAL_ARGS_MAX_BYTES, 'json')
+  if (call.rawArgs) return describeInputValue(call.rawArgs, APPROVAL_ARGS_MAX_BYTES, 'js')
+  return undefined
+}
+
+/** Render a Code Mode (`execute`) approval with its concrete nested calls and full script. */
+function renderCodeModeApproval(
+  content: Record<string, unknown>,
+  who: string,
+  title: string | undefined,
+  code: string,
+): string {
+  const gated = readGatedCalls(content)
+  const totalGated =
+    typeof content.gated_calls_total === 'number' &&
+    Number.isFinite(content.gated_calls_total) &&
+    content.gated_calls_total >= gated.length
+      ? Math.floor(content.gated_calls_total)
+      : gated.length
+  const omittedGated = Math.max(0, totalGated - gated.length)
+  const sections: string[] = []
+  let header: string
+
+  if (totalGated === 0) {
+    const label = displayToolName(title ?? 'execute')
+    header = `🔐 ${who} wants to run a Code Mode script (${label}) — react 👍/👎`
+  } else if (totalGated === 1 && gated.length === 1) {
+    const call = gated[0]!
+    const where = call.profile ? ` on ${call.profile}` : ''
+    const verb = nestedVerb(call)
+    if (call.command) {
+      const command = capTextBytes(call.command, APPROVAL_PAYLOAD_MAX_BYTES)
+      if (!command.includes('\n')) {
+        header = `🔐 ${who} wants to ${verb}: ${call.name}${where}: ${command} — react 👍/👎`
+      } else {
+        header = `🔐 ${who} wants to ${verb}: ${call.name}${where} — react 👍/👎`
+        sections.push(fencedBlock(command, 'sh'))
+      }
+    } else {
+      header = `🔐 ${who} wants to ${verb}: ${call.name}${where} — react 👍/👎`
+      const detail = renderGatedCallDetails(call)
+      if (detail) sections.push(detail)
+    }
+  } else if (gated.length === 0) {
+    header = `🔐 ${who} wants to run ${totalGated} gated calls (details omitted by the Matrix approval event size limit) — react 👍/👎`
+  } else {
+    const names = gated
+      .map((call) => `${call.name}${call.profile ? ` on ${call.profile}` : ''}`)
+      .join(', ')
+    header =
+      omittedGated > 0
+        ? `🔐 ${who} wants to run ${totalGated} gated calls (${gated.length} shown): ${names} — react 👍/👎`
+        : `🔐 ${who} wants to run ${gated.length} gated calls: ${names} — react 👍/👎`
+    for (const call of gated) {
+      const where = call.profile ? ` on ${call.profile}` : ''
+      const detail = renderGatedCallDetails(call)
+      sections.push(detail ? `${call.name}${where}:\n${detail}` : `${call.name}${where}`)
+    }
+  }
+  if (omittedGated > 0) {
+    sections.push(
+      `… ${omittedGated} more gated calls omitted by the Matrix approval event size limit`,
+    )
+  }
+
+  const script = capTextBytes(code, APPROVAL_PAYLOAD_MAX_BYTES)
+  sections.push(`Code Mode script:\n${fencedBlock(script, 'js')}`)
+  return [header, ...sections].join('\n\n')
+}
+
+/** Render a direct (non-Code-Mode) tool approval: exact action and its input. */
+function renderDirectApproval(content: Record<string, unknown>, who: string): string {
+  const title = nonEmptyString(content.tool_title) ?? nonEmptyString(content.tool_kind) ?? 'a tool call'
+  const kind = nonEmptyString(content.tool_kind)
+  const input =
+    content.tool_input && typeof content.tool_input === 'object' && !Array.isArray(content.tool_input)
+      ? (content.tool_input as Record<string, unknown>)
+      : undefined
+  const label = displayToolName(title)
+  const head = toolHead(title)
+  const command = input ? firstString(input, RAW_INPUT_COMMAND_KEYS) : undefined
+  const profile = input ? firstString(input, RAW_INPUT_MACHINE_KEYS) : undefined
+  const filepath = input ? firstString(input, RAW_INPUT_PATH_KEYS) : undefined
+  const pattern = input ? firstString(input, ['pattern', 'query', 'search', 'glob']) : undefined
+  const isSsh = head === 'ssh' || /^ssh[_.-]/i.test(title)
+  const sections: string[] = []
+  let header: string
+
+  if (command) {
+    const shown = capTextBytes(command, APPROVAL_PAYLOAD_MAX_BYTES)
+    if (isSsh) {
+      const where = profile ? ` on ${profile}` : ''
+      if (!shown.includes('\n')) {
+        header = `🔐 ${who} wants to run: ${label}${where}: ${shown} — react 👍/👎`
+      } else {
+        header = `🔐 ${who} wants to run: ${label}${where} — react 👍/👎`
+        sections.push(fencedBlock(shown, 'sh'))
+      }
+    } else if (!shown.includes('\n')) {
+      header = `🔐 ${who} wants to run: ${shown} — react 👍/👎`
+    } else {
+      const where = profile ? ` on ${profile}` : ''
+      header = `🔐 ${who} wants to run: ${label}${where} — react 👍/👎`
+      sections.push(fencedBlock(shown, 'sh'))
+    }
+  } else if (SEARCH_TOOL_HEADS.has(head)) {
+    const subject = pattern ? `${pattern}${filepath ? ` in ${filepath}` : ''}` : filepath ?? label
+    header = `🔐 ${who} wants to ${searchVerb(title)}: ${subject} — react 👍/👎`
+  } else if (isFileTool(title, kind)) {
+    const verb = pathToolVerb(title, kind)
+    const subject = filepath ?? label
+    header = `🔐 ${who} wants to ${verb}: ${subject} — react 👍/👎`
+    const diff = input ? toolCallDiff({ title, kind, raw_input: input }) : undefined
+    if (diff) {
+      sections.push(fencedBlock(diff, 'diff'))
+    } else {
+      const preview = editPreviewText(input)
+      if (preview) sections.push(fencedBlock(preview))
+    }
+  } else {
+    header = `🔐 ${who} wants to ${genericVerb(title, kind)}: ${label} — react 👍/👎`
+    if (input && Object.keys(input).length > 0) {
+      const detail = describeInputValue(input, APPROVAL_ARGS_MAX_BYTES, 'json')
+      if (detail) sections.push(detail)
+    } else if (typeof content.tool_input === 'string' && content.tool_input.length > 0) {
+      const detail = describeInputValue(content.tool_input, APPROVAL_ARGS_MAX_BYTES)
+      if (detail) sections.push(detail)
+    }
+  }
+
+  return [header, ...sections].join('\n\n')
+}
+
+function isCodeModeApproval(content: Record<string, unknown>, code: string | undefined): boolean {
+  if (content.code_mode === true) return true
+  if (!code) return false
+  const title = nonEmptyString(content.tool_title)
+  return title ? toolHead(title) === 'execute' || toolHead(title) === 'code' : false
 }
 
 export function toActivityNoticeBody(
@@ -258,9 +571,12 @@ export function toActivityNoticeBody(
   }
   if (nonEmptyString(content.body)) return null
   if (eventType === 'dev.zooid.approval_request') {
-    const { verb, detail } = approvalAction(content)
     const who = nonEmptyString(agentName) ?? 'An agent'
-    return clamp(`🔐 ${who} wants to ${verb}: ${detail} — react 👍/👎`)
+    const code = inputString(content.tool_input, 'code')
+    const body = isCodeModeApproval(content, code)
+      ? renderCodeModeApproval(content, who, nonEmptyString(content.tool_title), code!)
+      : renderDirectApproval(content, who)
+    return capTextBytes(body, APPROVAL_BODY_MAX_BYTES)
   }
   return null
 }

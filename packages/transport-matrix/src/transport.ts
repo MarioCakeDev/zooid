@@ -47,6 +47,7 @@ import {
   type ThreadState,
 } from './router.js'
 import { sessionKeyFor, composeHandoffKey } from './session-keys.js'
+import { boundApprovalContent } from './approval-content.js'
 import { PendingReturns, type ReleasedReturn } from './pending-returns.js'
 import { stripMention, extractMentions } from './mentions.js'
 import { WorkforceDirectory } from './workforce-publisher.js'
@@ -2067,6 +2068,8 @@ agents.onEvent = async (name, event: AgentEvent) => {
     if (handle.toolKind !== undefined) content.tool_kind = handle.toolKind
     if (handle.toolTitle !== undefined) content.tool_title = handle.toolTitle
     if (handle.toolInput !== undefined) content.tool_input = handle.toolInput
+    if (handle.codeMode) content.code_mode = true
+    if (handle.gatedCalls !== undefined) content.gated_calls = handle.gatedCalls
     approvalMeta.set(handle.approvalId, {
       roomId: ctx.roomId,
       threadRoot: ctx.threadRoot,
@@ -2078,7 +2081,7 @@ agents.onEvent = async (name, event: AgentEvent) => {
           roomId: ctx.roomId,
           asUserId: ctx.agent.userId,
           eventType: 'dev.zooid.approval_request',
-          content,
+          content: boundApprovalContent(content),
           threadRoot: ctx.threadRoot,
           agentName: ctx.agent.name,
         })
