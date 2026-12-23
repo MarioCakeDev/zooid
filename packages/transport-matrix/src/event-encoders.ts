@@ -543,16 +543,14 @@ function renderDirectApproval(content: Record<string, unknown>, who: string): st
   const sections: string[] = []
   const permissionMessage = cappedPermissionMessage(content)
   let detailSection: 'command' | 'file' | 'generic' | undefined
-  let concreteDetail: string | undefined
   let commandSectionPushed = false
   let header: string
+  const where = profile ? ` on ${profile}` : ''
 
   if (command) {
     const shown = capTextBytes(command, APPROVAL_PAYLOAD_MAX_BYTES)
     detailSection = 'command'
-    concreteDetail = shown
     if (isSsh) {
-      const where = profile ? ` on ${profile}` : ''
       if (!shown.includes('\n')) {
         header = `🔐 ${who} wants to run: ${label}${where}: ${shown} — react 👍/👎`
       } else {
@@ -563,7 +561,6 @@ function renderDirectApproval(content: Record<string, unknown>, who: string): st
     } else if (!shown.includes('\n')) {
       header = `🔐 ${who} wants to run: ${shown} — react 👍/👎`
     } else {
-      const where = profile ? ` on ${profile}` : ''
       header = `🔐 ${who} wants to run: ${label}${where} — react 👍/👎`
       sections.push(fencedBlock(shown, 'sh'))
       commandSectionPushed = true
@@ -571,7 +568,6 @@ function renderDirectApproval(content: Record<string, unknown>, who: string): st
   } else if (SEARCH_TOOL_HEADS.has(head)) {
     const subject = pattern ? `${pattern}${filepath ? ` in ${filepath}` : ''}` : filepath ?? label
     header = `🔐 ${who} wants to ${searchVerb(title)}: ${subject} — react 👍/👎`
-    concreteDetail = subject
   } else if (isFileTool(title, kind)) {
     const verb = pathToolVerb(title, kind)
     const subject = filepath ?? label
@@ -591,14 +587,12 @@ function renderDirectApproval(content: Record<string, unknown>, who: string): st
     header = `🔐 ${who} wants to ${genericVerb(title, kind)}: ${label} — react 👍/👎`
     if (input && Object.keys(input).length > 0) {
       const detail = describeInputValue(input, APPROVAL_ARGS_MAX_BYTES, 'json')
-      concreteDetail = prettyJson(input)
       if (detail) {
         sections.push(detail)
         detailSection = 'generic'
       }
     } else if (typeof content.tool_input === 'string' && content.tool_input.length > 0) {
       const detail = describeInputValue(content.tool_input, APPROVAL_ARGS_MAX_BYTES)
-      concreteDetail = content.tool_input
       if (detail) {
         sections.push(detail)
         detailSection = 'generic'
@@ -608,14 +602,21 @@ function renderDirectApproval(content: Record<string, unknown>, who: string): st
 
   if (permissionMessage !== undefined) {
     // `permission_message` is free-form agent text. Only let it replace the
-    // rendered concrete input when it actually contains that detail; otherwise
-    // keep the command/input section (and the normal header) alongside it.
+    // rendered command header/section when it is exactly the full rendered
+    // call we would print (tool + profile + complete command, single-line or
+    // fenced). Otherwise keep the original header and fenced detail alongside
+    // the message, so a message can never hide the concrete input.
+    const shown = command !== undefined ? capTextBytes(command, APPROVAL_PAYLOAD_MAX_BYTES) : undefined
+    const singleCall = shown !== undefined ? `${label}${where}: ${shown}` : undefined
+    const fencedCall =
+      shown !== undefined
+        ? `${label}${where}:\n${fencedBlock(shown, 'sh')}`
+        : undefined
     const covered =
-      detailSection !== 'file' &&
-      concreteDetail !== undefined &&
-      (permissionMessage.includes(concreteDetail) ||
-        (command !== undefined && permissionMessage.includes(command)))
-    if (covered && (detailSection === 'command' || detailSection === 'generic')) {
+      command !== undefined &&
+      detailSection === 'command' &&
+      (permissionMessage === singleCall || permissionMessage === fencedCall)
+    if (covered && detailSection === 'command') {
       sections.length = 0
       detailSection = undefined
     }
@@ -625,10 +626,10 @@ function renderDirectApproval(content: Record<string, unknown>, who: string): st
       sections.unshift(permissionMessage)
     }
     // Single-line commands normally live only in the header. When the message
-    // does not carry the command, keep a fenced copy so nothing concrete is
+    // is not the exact full call, keep a fenced copy so nothing concrete is
     // hidden.
-    if (command && !covered && !commandSectionPushed) {
-      sections.push(fencedBlock(capTextBytes(command, APPROVAL_PAYLOAD_MAX_BYTES), 'sh'))
+    if (command && !covered && !commandSectionPushed && shown !== undefined) {
+      sections.push(fencedBlock(shown, 'sh'))
       detailSection = 'command'
     }
   }

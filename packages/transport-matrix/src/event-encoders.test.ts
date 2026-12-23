@@ -848,6 +848,56 @@ describe('toActivityNoticeBody', () => {
     expect(body).toContain('"page": 2')
   })
 
+  it('does not treat a short command as covered by a longer permission message', () => {
+    const body = toActivityNoticeBody(
+      'dev.zooid.approval_request',
+      {
+        tool_kind: 'execute',
+        tool_title: 'ssh_privileged-command',
+        tool_input: { profile: 'oracle', command: 'id' },
+        permission_message: 'ssh.privileged-command on oracle: id -u',
+      },
+      'infra',
+    )
+    expect(body).toContain('🔐 infra wants to run: ssh.privileged-command on oracle: id — react 👍/👎')
+    expect(body).toContain('ssh.privileged-command on oracle: id -u')
+    expect(body).toContain('```sh\nid\n```')
+  })
+
+  it('does not treat a short command inside prose as covered', () => {
+    const body = toActivityNoticeBody(
+      'dev.zooid.approval_request',
+      {
+        tool_kind: 'execute',
+        tool_title: 'ssh_privileged-command',
+        tool_input: { profile: 'oracle', command: 'ls' },
+        permission_message: 'Also harmless',
+      },
+      'infra',
+    )
+    expect(body).toContain('🔐 infra wants to run: ssh.privileged-command on oracle: ls — react 👍/👎')
+    expect(body).toContain('Also harmless')
+    expect(body).toContain('```sh\nls\n```')
+  })
+
+  it('keeps tool and profile context when a permission message only repeats the command', () => {
+    const body = toActivityNoticeBody(
+      'dev.zooid.approval_request',
+      {
+        tool_kind: 'execute',
+        tool_title: 'ssh_privileged-command',
+        tool_input: { profile: 'oracle', command: 'id -u' },
+        permission_message: 'id -u',
+      },
+      'infra',
+    )
+    expect(body).toContain(
+      '🔐 infra wants to run: ssh.privileged-command on oracle: id -u — react 👍/👎',
+    )
+    expect(body).toContain('id -u')
+    expect(body).toContain('```sh\nid -u\n```')
+  })
+
   it('renders the whole Code Mode script when no gated nested call was identified', () => {
     const script = `const long = "${'y'.repeat(3000)}";\nreturn tools.ghost.run({ x: 1 });`
     const body = toActivityNoticeBody(
