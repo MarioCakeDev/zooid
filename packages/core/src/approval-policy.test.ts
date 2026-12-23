@@ -234,14 +234,14 @@ describe('real classifier + policy integration', () => {
     const strict = { posture: 'strict' as ApprovalPosture, extraL0: new Set<string>() }
     expect(
       classifyGateAction(
-        { tool: 'run-command', profile: 'maripop', command: 'git status' },
+        { tool: 'run-command', profile: 'maripop', command: 'git rev-parse HEAD' },
         permissive,
         (c, o) => classifier.classify(c, o),
       ).tier,
     ).toBe('L0')
     expect(
       classifyGateAction(
-        { tool: 'run-command', profile: 'oracle', command: 'git status' },
+        { tool: 'run-command', profile: 'oracle', command: 'git rev-parse HEAD' },
         strict,
         (c, o) => classifier.classify(c, o),
       ).tier,

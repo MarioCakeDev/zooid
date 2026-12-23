@@ -1309,7 +1309,25 @@ function classifyArgv(
         continue
       }
       if (token === '-fprint' || token === '-fprint0' || token === '-fprintf' || token === '-fls') {
-        combined = maxTier(combined, result('L1', 'L1:find-write', 'find write predicate mutates the filesystem'))
+        const target = args[i + 1]
+        if (!target) {
+          return unknown('unknown:find-write', `find ${token} without a destination`)
+        }
+        let finding: InternalResult
+        if (isRelativeTraversalPath(target)) {
+          finding = result(
+            'L2',
+            'L2:relative-traversal',
+            `find ${token} to relative path with ".." (${target}) cannot be safely classified`,
+          )
+        } else if (isBlockDevicePath(target)) {
+          finding = result('deny', 'deny:write-block-device', `find ${token} to block device ${target}`)
+        } else if (isProtectedWritePath(target) || isRootPath(target)) {
+          finding = result('L2', 'L2:protected-path', `find ${token} under protected path ${target}`)
+        } else {
+          finding = result('L1', 'L1:find-write', 'find write predicate mutates the filesystem')
+        }
+        combined = maxTier(combined, finding)
         i += token === '-fprintf' ? 3 : 2
         continue
       }
@@ -1432,10 +1450,17 @@ function classifyArgv(
       if (!target) {
         return unknown('unknown:sort-output', 'sort -o without a statically known destination')
       }
+      if (isRelativeTraversalPath(target)) {
+        return result(
+          'L2',
+          'L2:relative-traversal',
+          `sort output to relative path with ".." (${target}) cannot be safely classified`,
+        )
+      }
       if (isBlockDevicePath(target)) {
         return result('deny', 'deny:write-block-device', `sort output to block device ${target}`)
       }
-      if (isProtectedWritePath(target)) {
+      if (isProtectedWritePath(target) || isRootPath(target)) {
         return result('L2', 'L2:protected-path', `sort output under protected path ${target}`)
       }
       return result('L1', 'L1:sort-output', 'sort -o writes a file')
@@ -1524,9 +1549,9 @@ function classifyArgv(
       if (arg === '--') return false
       if (arg.startsWith('--')) {
         const name = arg.split('=', 1)[0]!
-        // GNU long options may be abbreviated; fail closed on any prefix
-        // that could resolve to an exec-capable option.
-        return unsafeLongOptions.some((opt) => opt.startsWith(name) && name.length >= 6)
+        // GNU long options may be abbreviated to any unambiguous prefix;
+        // fail closed on any non-empty prefix of an exec-capable option.
+        return name.length > 2 && unsafeLongOptions.some((opt) => opt.startsWith(name))
       }
       if (arg.startsWith('-') && arg.length > 1) {
         return arg.slice(1).includes('I') || arg.slice(1).includes('F')
@@ -1833,19 +1858,32 @@ function classifyGit(args: string[], ctx: ClassifyContext): InternalResult {
   const sub = args[i]
   if (!sub) return unknown('unknown:git', 'git without a subcommand')
   const rest = args.slice(i + 1)
-  const readOnly = new Set(['status', 'log', 'diff', 'show', 'rev-parse', 'describe', 'ls-files', 'blame', 'shortlog', 'cat-file'])
+  // These commands can execute repository-configured hooks/drivers by
+  // default (core.fsmonitor, diff.<driver>.textconv/.command, gpg, ...).
+  // Repo-local config and .gitattributes writes are L1/grantable, so an L1
+  // grant must not escalate to L0 execution through them.
+  const configuredDriverCommands = new Set(['status', 'log', 'diff', 'show', 'ls-files', 'blame'])
+  if (configuredDriverCommands.has(sub)) {
+    return unknown(
+      'unknown:git-driver-exec',
+      `git ${sub} can execute repository-configured hooks or diff/textconv drivers`,
+    )
+  }
+  const readOnly = new Set(['rev-parse', 'describe', 'shortlog', 'cat-file'])
   if (readOnly.has(sub)) {
     const driverExec = rest.some(
       (arg) =>
         arg === '--ext-diff' ||
         arg.startsWith('--ext-diff=') ||
         arg === '--textconv' ||
-        arg.startsWith('--textconv='),
+        arg.startsWith('--textconv=') ||
+        arg === '--filters' ||
+        arg.startsWith('--filters='),
     )
     if (driverExec) {
       return unknown(
         'unknown:git-driver-exec',
-        `git ${sub} with --ext-diff/--textconv can execute an external driver`,
+        `git ${sub} with --ext-diff/--textconv/--filters can execute an external driver`,
       )
     }
     return result('L0', `L0:git-${sub}`, `git ${sub} is read-only`)

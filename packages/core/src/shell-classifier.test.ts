@@ -165,6 +165,13 @@ describe('tree-sitter-bash classifier — L2 destructive/high-risk', () => {
     'echo x > ../../etc/passwd',
     'cp /tmp/x ../../etc/passwd',
     'touch ../etc/x',
+    'sort -o ../../etc/passwd file',
+    'sort --output=../../etc/passwd file',
+    'find /tmp -fprint /etc/passwd',
+    'find /tmp -fprint0 /etc/x',
+    'find /tmp -fprintf /etc/x %p',
+    'find /tmp -fls /etc/x',
+    'find /tmp -fprint ../../etc/passwd',
   ])('prompts as L2: %j', (command) => {
     const r = c(command)
     expect(r, `${command}: ${r.rule} ${r.reason}`).toMatchObject({
@@ -274,6 +281,9 @@ describe('tree-sitter-bash classifier — fail closed unknown', () => {
     'tar -tf arch.tar --checkpoint=1 --checkpoint-action=exec=/tmp/probe.sh',
     'tar -tf arch.tar --to-command=/tmp/probe.sh',
     'tar -tf arch.tar --rsh-command=/tmp/probe.sh',
+    'tar -tf arch.tar --use=/tmp/probe.sh',
+    'tar -tf arch.tar --rsh /tmp/probe.sh',
+    'tar -tf arch.tar --rmt /tmp/probe.sh',
     'true ||',
     'cat < <> /tmp/x',
   ])('fails closed on %j', (command) => {
@@ -295,13 +305,13 @@ describe('tree-sitter-bash classifier — posture and extra allowlist', () => {
     expect(c('git status').tier).toBe('unknown')
   })
 
-  it('allows git read-only on permissive profiles', () => {
-    expect(c('git status', { posture: 'permissive' })).toMatchObject({
+  it('allows truly read-only git queries on permissive profiles', () => {
+    expect(c('git rev-parse HEAD', { posture: 'permissive' })).toMatchObject({
       tier: 'L0',
       decision: 'auto-allow',
     })
-    expect(c('git log --oneline -5', { posture: 'permissive' }).tier).toBe('L0')
-    expect(c('git diff').tier).toBe('unknown')
+    expect(c('git cat-file -p HEAD', { posture: 'permissive' }).tier).toBe('L0')
+    expect(c('git diff', { posture: 'permissive' }).tier).toBe('unknown')
   })
 
   it('still prompts git branch/tag mutations as L1 on permissive profiles', () => {
@@ -309,12 +319,20 @@ describe('tree-sitter-bash classifier — posture and extra allowlist', () => {
     expect(c('git tag v1', { posture: 'permissive' }).tier).toBe('L1')
   })
 
-  it('fails closed on git read-only commands with external diff/textconv drivers', () => {
+  it('fails closed on git commands that can run configured hooks/diff/textconv drivers', () => {
     for (const command of [
       'git diff --ext-diff',
       'git log -p --ext-diff',
       'git show --textconv HEAD',
       'git diff --textconv',
+      'git diff',
+      'git log -p -1',
+      'git log --oneline -5',
+      'git show',
+      'git blame a.txt',
+      'git status --short',
+      'git ls-files',
+      'git cat-file --filters HEAD:a.txt',
     ]) {
       const r = c(command, { posture: 'permissive' })
       expect(r, `${command}: ${r.rule} ${r.reason}`).toMatchObject({
