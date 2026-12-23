@@ -15,6 +15,7 @@ export {
   approvalDecisionToPermissionResponse,
 } from './event-mapping.js'
 export type {
+  AcpMcpServerSpec,
   AgentConfig,
   AgentEvent,
   ApprovalDecision,

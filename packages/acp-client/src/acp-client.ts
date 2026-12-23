@@ -25,6 +25,7 @@ import { acpUpdateToAgentEvent, approvalDecisionToPermissionResponse } from './e
 import { TurnTracker, type TapEvent } from './turn-tracker.js'
 import { AcpSessionWedgeError, classify } from './errors.js'
 import type {
+  AcpMcpServerSpec,
   AgentConfig,
   AgentEvent,
   ApprovalDecision,
@@ -152,12 +153,18 @@ export interface AcpClientOptions {
     threadId: string,
     channelId?: string,
     sessionKey?: string,
-  ) => Promise<{
-    name: string
-    command: string
-    args: string[]
-    env: Array<{ name: string; value: string }>
-  }>
+  ) => Promise<AcpMcpServerSpec>
+  /**
+   * Optional per-session remote MCP servers (e.g. the SSH broker). Called once
+   * per session together with contextSpawn; the returned HTTP spec is included
+   * in `session/new mcpServers` (and session/load/resume) so the agent reaches
+   * the broker with a session-bound bearer token the daemon minted.
+   */
+  extraMcpSpawn?: (
+    threadRoot: string,
+    channelId?: string,
+    sessionKey?: string,
+  ) => Promise<AcpMcpServerSpec | undefined>
   /** Handshake deadlines. See {@link AcpClientTimeouts}. */
   timeouts?: AcpClientTimeouts
 }
@@ -421,20 +428,29 @@ export class AcpClient {
       return cached.sessionId
     }
 
-    const mcpServers = this.options.contextSpawn
-      ? [await this.options.contextSpawn(contextThreadId ?? threadId, channelId, threadId)]
-      : []
+    const mcpServers: AcpMcpServerSpec[] = []
+    if (this.options.contextSpawn) {
+      mcpServers.push(await this.options.contextSpawn(contextThreadId ?? threadId, channelId, threadId))
+    }
+    if (this.options.extraMcpSpawn) {
+      const extra = await this.options.extraMcpSpawn(
+        contextThreadId ?? threadId,
+        channelId,
+        threadId,
+      )
+      if (extra) mcpServers.push(extra)
+    }
     if (generation !== this.generation) throw new Error('ACP connection changed during session setup')
     process.stderr.write(
       `[acp-client:${this.options.agent.id}] ensureSession(${threadId}) mcpServers=${
         mcpServers.length === 0
           ? '[]'
           : JSON.stringify(
-              mcpServers.map((s) => ({
-                name: s.name,
-                command: s.command,
-                args: s.args,
-              })),
+              mcpServers.map((s) =>
+                'command' in s
+                  ? { name: s.name, command: s.command, args: s.args }
+                  : { type: 'http', name: s.name },
+              ),
             )
       }\n`,
     )

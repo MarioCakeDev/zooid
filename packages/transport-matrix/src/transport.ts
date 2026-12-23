@@ -5,6 +5,7 @@ import {
 import {
   unsupportedSchemaReasons,
   validateElicitationContent,
+  type ApprovalGate,
   type ElicitationCorrelator,
   type ElicitationResolution,
   type PendingElicitation,
@@ -48,6 +49,7 @@ import {
 } from './router.js'
 import { sessionKeyFor, composeHandoffKey } from './session-keys.js'
 import { boundApprovalContent } from './approval-content.js'
+import { MatrixApprovalGateController } from './approval-gate-matrix.js'
 import { PendingReturns, type ReleasedReturn } from './pending-returns.js'
 import { stripMention, extractMentions } from './mentions.js'
 import { WorkforceDirectory } from './workforce-publisher.js'
@@ -200,6 +202,8 @@ export interface CreateMatrixTransportOptions {
   elicitationRetryDelayMs?: number
   /** Deferred-return fallback window. Defaults to `RETURN_GRACE_MS`. */
   returnGraceMs?: number
+  /** Optional daemon-side approval gate (SSH broker prompts/receipts/revoke). */
+  approvalGate?: ApprovalGate
   /** Fallback for a hold on a callee on another workstation ([[ZOD092]] §5). Defaults to `REMOTE_RETURN_GRACE_MS`. */
   remoteReturnGraceMs?: number
 }
@@ -540,6 +544,10 @@ export function createMatrixTransport(opts: CreateMatrixTransportOptions) {
   const invocations = new InvocationRegistry()
   const pendingInput = opts.pendingInput ?? opts.elicitations ?? NO_PENDING_INPUT
   const bindingFor = (name: string) => bindings.find((b) => b.name === name)
+  const approvalGateController = opts.approvalGate
+    ? new MatrixApprovalGateController({ client, bindings, gate: opts.approvalGate })
+    : undefined
+  if (approvalGateController) approvalGateController.attach()
   const turnQueues = new Map<string, Promise<void>>()
   // Every workstation's agents, from the space's roster state events; the
   // router uses it to tell another daemon's agent from a human.
@@ -2538,6 +2546,23 @@ agents.onEvent = async (name, event: AgentEvent) => {
       return
     }
     if (evt.type === 'm.room.message' && (await maybeHandleApprovalMessage(evt))) {
+      return
+    }
+    // Daemon-side SSH approval gate: owner reactions on prompt/receipt messages
+    // and a `revoke` reply in the thread. Non-owners are ignored by the
+    // controller; these are never routed to an agent.
+    if (
+      approvalGateController &&
+      evt.type === 'm.reaction' &&
+      (await approvalGateController.handleReaction(evt))
+    ) {
+      return
+    }
+    if (
+      approvalGateController &&
+      evt.type === 'm.room.message' &&
+      (await approvalGateController.handleMessage(evt))
+    ) {
       return
     }
     // Interactive elicitation from a stock client: a number-keycap reaction on

@@ -8,6 +8,7 @@ import {
   JsonFileSessionStore,
   resolvePreset,
   type AgentEvent,
+  type AcpMcpServerSpec,
   type ApprovalDecision,
   type ApprovalRequest,
   type PromptInput,
@@ -141,6 +142,11 @@ export interface AcpAgentRegistryOptions {
    */
   contextSpawns?: Record<string, ContextSpawnFactory | undefined>
   /**
+   * Per-agent factory for additional remote (HTTP) MCP servers injected into
+   * each ACP session, e.g. the per-session SSH broker endpoint.
+   */
+  extraMcpSpawns?: Record<string, ExtraMcpSpawnFactory | undefined>
+  /**
    * Per-agent resolved bind-mount list. Threaded into the AcpClient's spawn
    * spec; honoured by the docker runtime, ignored by the local runtime.
    */
@@ -253,12 +259,13 @@ export type ContextSpawnFactory = (
   threadId: string,
   channelId?: string,
   sessionKey?: string,
-) => Promise<{
-  name: string
-  command: string
-  args: string[]
-  env: Array<{ name: string; value: string }>
-}>
+) => Promise<AcpMcpServerSpec>
+
+export type ExtraMcpSpawnFactory = (
+  threadRoot: string,
+  channelId?: string,
+  sessionKey?: string,
+) => Promise<AcpMcpServerSpec | undefined>
 
 export class AcpAgentRegistry implements AcpRegistry {
   readonly opts: AcpAgentRegistryOptions
@@ -699,6 +706,7 @@ export class AcpAgentRegistry implements AcpRegistry {
       },
       sessionIdleTimeoutMs: cfg.session_idle_timeout_ms,
       contextSpawn: this.opts.contextSpawns?.[name],
+      extraMcpSpawn: this.opts.extraMcpSpawns?.[name],
       timeouts: this.resolveTimeouts(name),
     })
     try {

@@ -33,6 +33,8 @@
     "@bufbuild/cel": "^0.6.1",
     "@zooid/acp-client": "workspace:^",
     "dotenv-expand": "^13.0.0",
+    "tree-sitter-bash": "^0.25.1",
+    "web-tree-sitter": "^0.27.3",
     "yaml": "^2.5.0"
   },
   "devDependencies": {

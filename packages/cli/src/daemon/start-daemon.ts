@@ -6,7 +6,9 @@ import type { AddressInfo } from 'node:net'
 import { serve, type ServerType } from '@hono/node-server'
 import {
   ApprovalCorrelator,
+  ApprovalGate,
   ElicitationCorrelator,
+  createShellClassifier,
   containerEngineOf,
   findConfigFile,
   findHttpTransport,
@@ -51,6 +53,7 @@ import { mountWebhookRoutes, WEBHOOK_ROUTE_PREFIX } from './webhook-routes.js'
 import { loadCustomVerifiers } from './load-custom-verifiers.js'
 import { joinTriggerRooms } from './trigger-rooms.js'
 import { ignoredHooksWarning } from './ignored-hooks.js'
+import { startApprovalApi, type ApprovalApiHandle } from './approval-api.js'
 
 export interface StartDaemonOpts {
   configPath?: string
@@ -98,6 +101,8 @@ export interface DaemonHandle {
   agentNames: string[]
   /** VAPID public key for web push, when the gateway bound (appservice mode with a data dir). */
   vapidPublicKey?: string
+  /** Internal approval-gate HTTP API port, when the gate is enabled and started. */
+  approvalGatePort?: number
   stop(): Promise<void>
   whenStopped: Promise<void>
 }
@@ -138,6 +143,39 @@ export async function startDaemon(opts: StartDaemonOpts = {}): Promise<DaemonHan
 
   const approvals = new ApprovalCorrelator()
   const elicitations = new ElicitationCorrelator()
+  const matrix = findMatrixTransport(config)
+
+  let approvalGate: ApprovalGate | undefined
+  let sshBroker: { url: string; name?: string } | undefined
+  if (config.approvals && matrix) {
+    const fallbackOwners = matrix.transport.admins ?? []
+    const owners =
+      config.approvals.owners.length > 0 ? config.approvals.owners : fallbackOwners
+    const shellClassifier = await createShellClassifier()
+    approvalGate = new ApprovalGate({
+      config: { ...config.approvals, owners },
+      classifyShell: (command, opts) => shellClassifier.classify(command, opts),
+    })
+    if (owners.length === 0) {
+      console.warn(
+        '[approval-gate] no owners/admin configured — approval prompts will be denied (fail closed)',
+      )
+    }
+    const brokerUrl =
+      process.env.SSH_BROKER_MCP_URL?.trim() || config.approvals.broker_url
+    if (brokerUrl) {
+      let parsed: URL
+      try {
+        parsed = new URL(brokerUrl)
+      } catch {
+        throw new Error(`SSH broker URL is not valid: ${JSON.stringify(brokerUrl)}`)
+      }
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+        throw new Error('SSH broker URL must use http:// or https://')
+      }
+      sshBroker = { url: brokerUrl, name: config.approvals.broker_name }
+    }
+  }
 
   const runDir = opts.agentsDir
     ? join(opts.agentsDir, '..', 'run')
@@ -162,6 +200,8 @@ export async function startDaemon(opts: StartDaemonOpts = {}): Promise<DaemonHan
     configDir,
     dataDir,
     daemonHome: process.env.HOME,
+    approvalGate,
+    sshBroker,
   })
   const agentNames = Object.keys(config.agents)
 
@@ -214,13 +254,14 @@ export async function startDaemon(opts: StartDaemonOpts = {}): Promise<DaemonHan
   let server: ServerType | null = null
   let syncLoops: SyncLoop[] | undefined
   let triggers: { stop(): Promise<void> } | undefined
+  let approvalApi: ApprovalApiHandle | undefined
+  let approvalGatePort: number | undefined
   let stopped = false
   let resolveStopped!: () => void
   const whenStopped = new Promise<void>((r) => {
     resolveStopped = r
   })
 
-  const matrix = findMatrixTransport(config)
   let port: number
   let vapidPublicKey: string | undefined
 
@@ -278,6 +319,7 @@ export async function startDaemon(opts: StartDaemonOpts = {}): Promise<DaemonHan
       agents: registry,
       approvals,
       elicitations,
+      approvalGate,
       client,
       bindings,
       hsToken: matrix.transport.hs_token,
@@ -299,6 +341,37 @@ export async function startDaemon(opts: StartDaemonOpts = {}): Promise<DaemonHan
       },
     })
     contextSpawnRegistry.setTaskActions(transport.taskActions)
+
+    if (approvalGate) {
+      const serviceCredential = process.env.APPROVAL_GATE_SERVICE_TOKEN?.trim()
+      if (!serviceCredential || serviceCredential.length < 16) {
+        console.error(
+          '[approval-gate] APPROVAL_GATE_SERVICE_TOKEN missing or shorter than 16 chars — ' +
+            'internal approval API NOT started (broker calls will fail closed)',
+        )
+      } else {
+        const rawPort = process.env.APPROVAL_GATE_PORT?.trim()
+        let requestedPort = 9100
+        if (rawPort) {
+          const parsedPort = Number(rawPort)
+          if (!Number.isInteger(parsedPort) || parsedPort < 0 || parsedPort > 65535) {
+            throw new Error(
+              `APPROVAL_GATE_PORT must be an integer 0..65535 (got ${JSON.stringify(rawPort)})`,
+            )
+          }
+          requestedPort = parsedPort
+        }
+        const host = process.env.APPROVAL_GATE_HOST?.trim() || '0.0.0.0'
+        approvalApi = await startApprovalApi({
+          gate: approvalGate,
+          serviceCredential,
+          host,
+          port: requestedPort,
+        })
+        approvalGatePort = approvalApi.port
+        console.log(`[approval-gate] listening on ${host}:${approvalGatePort}`)
+      }
+    }
 
     // Declared here, assigned after the listener is up. The closures below
     // read it at call time, so they can be built before the space exists.
@@ -510,6 +583,11 @@ export async function startDaemon(opts: StartDaemonOpts = {}): Promise<DaemonHan
       // swallow
     }
     try {
+      if (approvalApi) await approvalApi.close()
+    } catch {
+      // swallow
+    }
+    try {
       if (server) await closeAsync(server)
     } catch {
       // swallow
@@ -541,5 +619,12 @@ export async function startDaemon(opts: StartDaemonOpts = {}): Promise<DaemonHan
     process.on('SIGTERM', () => handler('SIGTERM'))
   }
 
-  return { port, agentNames, vapidPublicKey, stop, whenStopped }
+  return {
+    port,
+    agentNames,
+    vapidPublicKey,
+    ...(approvalGatePort !== undefined ? { approvalGatePort } : {}),
+    stop,
+    whenStopped,
+  }
 }

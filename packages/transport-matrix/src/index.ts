@@ -70,3 +70,12 @@ export type { CompletionInputs, CompletionDecision, StopReason } from './task-co
 export { checkDelegable, buildAssignmentContent, renderCompletionPrompt, renderInvocationReturn, renderHandoffReturn } from './task-dispatch.js'
 
 export { ElicitationEventType } from './elicitation-events.js'
+export {
+  MatrixApprovalGateController,
+  formatPromptBlocks,
+  outcomeText,
+  grantReceiptText,
+  grantRevokedText,
+  hardDenyText,
+} from './approval-gate-matrix.js'
+export type { MatrixApprovalGateControllerOptions } from './approval-gate-matrix.js'
