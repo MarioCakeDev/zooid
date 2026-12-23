@@ -119,7 +119,7 @@ export interface ParsedCodeModeCalls {
 export function parseCodeModeCalls(code: string): ParsedCodeModeCalls {
   const lexed = tokenize(code)
   const tokens = lexed
-  const aliasInfo = collectAliases(tokens)
+  const aliasInfo = collectAliases(tokens, code)
   const aliases = aliasInfo.aliases
   const consumedInAliases = aliasInfo.consumed
   const calls: ApprovalToolCall[] = []
@@ -347,7 +347,7 @@ function tokenize(code: string): Token[] {
       continue
     }
     if (ch === '/') {
-      const slashKind = slashKindForToken(tokens[tokens.length - 1])
+      const slashKind = slashKindForToken(tokens)
       if (slashKind !== 'division') {
         const start = i
         i++
@@ -430,6 +430,12 @@ function tokenize(code: string): Token[] {
       while (i < code.length && /[0-9A-Fa-fxXoObBeE._]/.test(code[i]!)) i++
       const value = code.slice(start, i)
       tokens.push({ kind: 'number', value, raw: value, start, end: i })
+      continue
+    }
+    if ((ch === '+' || ch === '-') && code[i + 1] === ch) {
+      const pair = ch + ch
+      tokens.push({ kind: 'punct', value: pair, raw: pair, start: i, end: i + 2 })
+      i += 2
       continue
     }
     tokens.push({ kind: 'punct', value: ch, raw: ch, start: i, end: i + 1 })
@@ -559,7 +565,16 @@ function skipTemplateExpression(
       sawNewline = false
       continue
     }
+    if ((ch === '+' || ch === '-') && code[i + 1] === ch) {
+      // Postfix/prefix ++/-- leaves a value on the left for slash
+      // classification; `y++ / 2` is division, never a regex.
+      i += 2
+      last = { kind: 'value' }
+      sawNewline = false
+      continue
+    }
     if (isIdentStart(ch) || (ch === '\\' && code[i + 1] === 'u')) {
+      const propertyAccess: boolean = last.kind === 'punct' && last.value === '.'
       let word = ''
       if (isIdentStart(ch)) {
         word += ch
@@ -594,7 +609,10 @@ function skipTemplateExpression(
         }
         break
       }
-      last = REGEX_PRECEDING_KEYWORDS.has(word) ? { kind: 'keyword' } : { kind: 'value' }
+      last =
+        !propertyAccess && REGEX_PRECEDING_KEYWORDS.has(word)
+          ? { kind: 'keyword' }
+          : { kind: 'value' }
       sawNewline = false
       continue
     }
@@ -659,14 +677,19 @@ type SlashKind = 'regex' | 'division' | 'ambiguous'
  * caller fails closed by marking the regex token ambiguous so the script
  * prompts instead of auto-allowing.
  */
-function slashKindForToken(prev: Token | undefined): SlashKind {
+function slashKindForToken(tokens: Token[]): SlashKind {
+  const prev = tokens[tokens.length - 1]
   if (!prev) return 'regex'
   if (prev.kind === 'ident') {
+    const before = tokens[tokens.length - 2]
+    if (before?.kind === 'punct' && before.value === '.') return 'division'
     return REGEX_PRECEDING_KEYWORDS.has(prev.value) ? 'regex' : 'division'
   }
   if (prev.kind === 'punct') {
-    if (REGEX_PRECEDING_PUNCT.has(prev.value)) return 'regex'
+    if (prev.value === '++' || prev.value === '--') return 'division'
     if (prev.value === ')' || prev.value === ']' || prev.value === '}') return 'ambiguous'
+    if (prev.value === '.') return 'division'
+    if (REGEX_PRECEDING_PUNCT.has(prev.value)) return 'regex'
   }
   return 'division'
 }
@@ -850,7 +873,22 @@ function readAccessChain(
   return { parts, nextIndex: j, dynamicProperty }
 }
 
-function collectAliases(tokens: Token[]): {
+function isAliasTerminator(tokens: Token[], nextIndex: number, code: string): boolean {
+  const tok = tokens[nextIndex]
+  if (!tok) return true
+  if (tok.kind === 'punct' && (tok.value === ';' || tok.value === ',' || tok.value === '}')) {
+    return true
+  }
+  const prev = tokens[nextIndex - 1]
+  if (prev && /[\r\n]/.test(code.slice(prev.end, tok.start))) {
+    // ASI is suppressed when the next token can continue the expression
+    // (member/call/operator); leave those to the main scanner.
+    return tok.kind !== 'punct'
+  }
+  return false
+}
+
+function collectAliases(tokens: Token[], code: string): {
   aliases: Map<string, string[]>
   consumed: Set<number>
   unresolved: boolean
@@ -872,11 +910,10 @@ function collectAliases(tokens: Token[]): {
         tokens[chainStart]!.value === 'tools' ? [] : aliases.get(tokens[chainStart]!.value)!,
       )
       if (chain.dynamicProperty || chain.parts.length === 0) continue
-      // `const x = tools.ssh["privileged-command"]({…})` is a call, not a
-      // function alias declaration.
-      if (tokens[chain.nextIndex]?.kind === 'punct' && tokens[chain.nextIndex]!.value === '(') {
-        continue
-      }
+      // Only a bare chain up to a declaration/statement terminator is a pure
+      // alias; calls (`(`, `?.(`), optional access (`?.[`) and member
+      // continuations (`?.call`) must stay visible to the main scanner.
+      if (!isAliasTerminator(tokens, chain.nextIndex, code)) continue
       aliases.set(target.value, chain.parts)
       consumed.add(i + 1)
       for (let k = i + 2; k < chain.nextIndex; k++) consumed.add(k)
@@ -898,9 +935,7 @@ function collectAliases(tokens: Token[]): {
         unresolved = true
         continue
       }
-      if (tokens[chain.nextIndex]?.kind === 'punct' && tokens[chain.nextIndex]!.value === '(') {
-        continue
-      }
+      if (!isAliasTerminator(tokens, chain.nextIndex, code)) continue
       // Parse `{ ssh }`, `{ ssh: node }`, `{ "ssh": node }` strictly. Anything
       // else (computed `[...]` keys, nested destructuring, defaults, rest)
       // cannot be statically resolved and must never be silently consumed.

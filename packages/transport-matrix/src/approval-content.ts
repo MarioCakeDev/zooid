@@ -108,17 +108,6 @@ function collectPayloadSlots(root: Record<string, unknown>): StringSlot[] {
       }
       continue
     }
-    if (field === 'options' && Array.isArray(item)) {
-      for (const option of item) {
-        if (!isPlainObject(option)) continue
-        if (option.name !== undefined) {
-          visit(option.name, (next) => {
-            option.name = next
-          })
-        }
-      }
-      continue
-    }
     visit(item, (next) => {
       root[field] = next
     })
@@ -127,32 +116,24 @@ function collectPayloadSlots(root: Record<string, unknown>): StringSlot[] {
 }
 
 function shrinkPayloadSlots(slots: StringSlot[], overflow: number): boolean {
-  const totalBytes = slots.reduce((sum, slot) => sum + slot.bytes, 0)
-  if (totalBytes === 0) return false
-  const targetTotal = Math.max(0, totalBytes - overflow - 128)
+  let remaining = overflow + 128
   let changed = false
-  for (const slot of slots) {
+  const ordered = [...slots].sort((a, b) => b.bytes - a.bytes)
+  for (const slot of ordered) {
+    if (remaining <= 0) break
     if (slot.bytes <= 3) continue
-    const proportion = (slot.bytes * targetTotal) / totalBytes
-    let target = Math.floor(proportion)
-    if (target >= slot.bytes) target = slot.bytes - 1
-    if (target < 3) target = 3
+    const canShrink = slot.bytes - 3
+    const reduction = Math.min(canShrink, remaining)
+    const target = slot.bytes - reduction
     if (target >= slot.bytes) continue
     const next = truncateUtf8(slot.value, target)
-    if (next !== slot.value && utf8Bytes(next) < slot.bytes) {
-      slot.set(next)
-      changed = true
-    }
+    const saved = slot.bytes - utf8Bytes(next)
+    if (saved <= 0) continue
+    slot.set(next)
+    remaining -= saved
+    changed = true
   }
-  if (changed) return true
-  const largest = slots
-    .filter((slot) => slot.bytes > 3)
-    .sort((a, b) => b.bytes - a.bytes)[0]
-  if (!largest) return false
-  const next = truncateUtf8(largest.value, largest.bytes - 1)
-  if (next === largest.value || utf8Bytes(next) >= largest.bytes) return false
-  largest.set(next)
-  return true
+  return changed
 }
 
 function noteGatedTrim(copy: Record<string, unknown>): void {
@@ -216,6 +197,20 @@ function trimStructure(copy: Record<string, unknown>): boolean {
   if (Array.isArray(copy.options) && copy.options.length > 1) {
     const remove = Math.max(1, Math.ceil(copy.options.length / 2))
     copy.options.splice(copy.options.length - remove, remove)
+    return true
+  }
+  if (Array.isArray(copy.options) && copy.options.length === 1) {
+    const option = copy.options[0]
+    if (isPlainObject(option)) {
+      const fields = Object.keys(option).filter((field) => field !== TRUNCATED_FIELD)
+      if (fields.length > 0) {
+        const remove = Math.max(1, Math.ceil(fields.length / 2))
+        for (const field of fields.slice(fields.length - remove)) delete option[field]
+        option[TRUNCATED_FIELD] = '…'
+        return true
+      }
+    }
+    copy.options = []
     return true
   }
   if (copy.gated_calls !== undefined) {

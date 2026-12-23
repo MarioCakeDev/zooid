@@ -203,6 +203,31 @@ describe('parseCodeModeCalls', () => {
     expect(parseCodeModeCalls('ev\\u{110000}l("x")').unresolved).toBe(true)
   })
 
+  it('classifies division after postfix ++ and keyword-named properties as division', () => {
+    for (const code of [
+      'let y = 2; const x = y++ / 2; await tools.ssh["privileged-command"]({ profile: "oracle", command: "id -u" }); const z = 3 / 4;',
+      'const obj = { return: 4 }; const x = obj.return / 2; await tools.ssh["privileged-command"]({ profile: "oracle", command: "id -u" }); const z = 3 / 4;',
+      'const out = `${(() => { let y = 2; const x = y++ / 2; return x; })() || await tools.ssh["privileged-command"]({ profile: "oracle", command: "id -u" })}`;',
+      'const out = `${(() => { const obj = { return: 4 }; const x = obj.return / 2; return x; })() || await tools.ssh["privileged-command"]({ profile: "oracle", command: "id -u" })}`;',
+    ]) {
+      const parsed = parseCodeModeCalls(code)
+      expect(parsed.calls.map((c) => c.name), code).toContain('ssh.privileged-command')
+      expect(parsed.unresolved, code).toBe(false)
+    }
+  })
+
+  it('does not swallow optional call/access continuations in alias declarations', () => {
+    for (const code of [
+      'const x = tools.ssh["privileged-command"]?.({ profile: "oracle", command: "id -u" });',
+      'const x = tools.ssh["privileged-command"]?.call(null, { profile: "oracle", command: "id -u" });',
+      'const x = tools.ssh?.["privileged-command"]({ profile: "oracle", command: "id -u" });',
+      'const { x } = tools.ssh?.["privileged-command"]({ profile: "oracle", command: "id -u" });',
+    ]) {
+      const parsed = parseCodeModeCalls(code)
+      expect(parsed.calls.length > 0 || parsed.unresolved, code).toBe(true)
+    }
+  })
+
   it('marks computed destructuring keys as unresolved', () => {
     const parsed = parseCodeModeCalls(
       `const { ["privileged-command"]: p } = tools.ssh; await p({ profile: "oracle", command: "id -u" });`,

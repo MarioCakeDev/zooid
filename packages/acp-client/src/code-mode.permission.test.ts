@@ -177,6 +177,42 @@ describe('Code Mode permission interception', () => {
     }
   })
 
+  it('does not auto-allow division after postfix ++ or keyword-named properties', async () => {
+    for (const code of [
+      'let y = 2; const x = y++ / 2; await tools.ssh["privileged-command"]({ profile: "oracle", command: "id -u" }); const z = 3 / 4;',
+      'const obj = { return: 4 }; const x = obj.return / 2; await tools.ssh["privileged-command"]({ profile: "oracle", command: "id -u" }); const z = 3 / 4;',
+      'const out = `${(() => { let y = 2; const x = y++ / 2; return x; })() || await tools.ssh["privileged-command"]({ profile: "oracle", command: "id -u" })}`;',
+      'const out = `${(() => { const obj = { return: 4 }; const x = obj.return / 2; return x; })() || await tools.ssh["privileged-command"]({ profile: "oracle", command: "id -u" })}`;',
+    ]) {
+      const onApprovalRequest = vi.fn(async () => ({ decision: 'cancel' as const }))
+      const { callbacks } = makeClient(onApprovalRequest)
+      await callbacks.requestPermission({
+        sessionId: 's1',
+        toolCall: { toolCallId: 'tc1', title: 'execute', rawInput: { code } },
+        options,
+      })
+      expect(onApprovalRequest, code).toHaveBeenCalledTimes(1)
+    }
+  })
+
+  it('does not auto-allow optional call/access continuations in alias declarations', async () => {
+    for (const code of [
+      'const x = tools.ssh["privileged-command"]?.({ profile: "oracle", command: "id -u" });',
+      'const x = tools.ssh["privileged-command"]?.call(null, { profile: "oracle", command: "id -u" });',
+      'const x = tools.ssh?.["privileged-command"]({ profile: "oracle", command: "id -u" });',
+      'const { x } = tools.ssh?.["privileged-command"]({ profile: "oracle", command: "id -u" });',
+    ]) {
+      const onApprovalRequest = vi.fn(async () => ({ decision: 'cancel' as const }))
+      const { callbacks } = makeClient(onApprovalRequest)
+      await callbacks.requestPermission({
+        sessionId: 's1',
+        toolCall: { toolCallId: 'tc1', title: 'execute', rawInput: { code } },
+        options,
+      })
+      expect(onApprovalRequest, code).toHaveBeenCalledTimes(1)
+    }
+  })
+
   it('does not auto-allow escaped or long-leading-zero tool/eval names', async () => {
     for (const code of [
       '\\u{00000000000000000000074}ools.ssh["privileged-command"]({ profile: "oracle", command: "id -u" })',

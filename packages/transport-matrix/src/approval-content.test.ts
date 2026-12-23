@@ -88,7 +88,7 @@ describe('boundApprovalContent', () => {
     expect(JSON.stringify(bounded)).toContain('__truncated__')
   })
 
-  it('bounds large option names', () => {
+  it('bounds large option names and long optionIds', () => {
     const bounded = boundApprovalContent({
       approval_id: 'a1',
       tool_title: 'bash',
@@ -104,6 +104,21 @@ describe('boundApprovalContent', () => {
     const options = bounded.options as Array<Record<string, unknown>>
     expect(options[0]!.optionId).toBe('allow_once')
     expect(JSON.stringify(options[0]!.name)).toContain('truncated')
+
+    const longId = boundApprovalContent({
+      approval_id: 'a1',
+      tool_title: 'bash',
+      options: [
+        {
+          optionId: 'i'.repeat(60_000),
+          name: 'Allow',
+          kind: 'allow_once',
+        },
+      ],
+    })
+    expect(jsonBytes(longId)).toBeLessThanOrEqual(APPROVAL_EVENT_CONTENT_MAX_BYTES)
+    const longOptions = longId.options as Array<Record<string, unknown>>
+    expect(JSON.stringify(longOptions[0]!.optionId)).toContain('truncated')
   })
 
   it('leaves a normal approval content untouched', () => {
