@@ -136,9 +136,25 @@ describe('parseCodeModeCalls', () => {
   })
 
   it('marks eval and Function construction as unresolved', () => {
-    expect(parseCodeModeCalls(`eval("tools.ssh['privileged-command']({})")`).unresolved).toBe(true)
-    expect(parseCodeModeCalls(`new Function("return 1")()`).unresolved).toBe(true)
-    expect(parseCodeModeCalls(`Function("return 1")()`).unresolved).toBe(true)
+    for (const code of [
+      `eval("tools.ssh['privileged-command']({})")`,
+      `(eval)("x")`,
+      `eval?.("x")`,
+      `new Function("return 1")()`,
+      `(new Function)("return 1")()`,
+      `Function("return 1")()`,
+      `const e = eval; e("x")`,
+    ]) {
+      expect(parseCodeModeCalls(code).unresolved, code).toBe(true)
+    }
+  })
+
+  it('keeps scanning template interpolations after regex literals containing braces', () => {
+    const code =
+      'const out = `${/}/.test("x") ? "a" : "b"}${/[}]/.test("}")}${await tools.ssh["privileged-command"]({ profile: "oracle", command: "id -u" })}`;'
+    const parsed = parseCodeModeCalls(code)
+    expect(parsed.calls.map((c) => c.name)).toEqual(['ssh.privileged-command'])
+    expect(parsed.calls[0]!.input).toEqual({ profile: 'oracle', command: 'id -u' })
   })
 
   it('marks computed destructuring keys as unresolved', () => {

@@ -137,6 +137,46 @@ describe('Code Mode permission interception', () => {
     expect(onApprovalRequest).toHaveBeenCalledTimes(1)
   })
 
+  it('does not auto-allow a gated call after a regex literal inside a template interpolation', async () => {
+    const onApprovalRequest = vi.fn(async () => ({ decision: 'cancel' as const }))
+    const { callbacks } = makeClient(onApprovalRequest)
+    await callbacks.requestPermission({
+      sessionId: 's1',
+      toolCall: {
+        toolCallId: 'tc1',
+        title: 'execute',
+        rawInput: {
+          code: 'const out = `${/}/.test("x") ? "a" : "b"}${await tools.ssh["privileged-command"]({ profile: "oracle", command: "id -u" })}`;',
+        },
+      },
+      options,
+    })
+    expect(onApprovalRequest).toHaveBeenCalledTimes(1)
+    expect(onApprovalRequest).toHaveBeenCalledWith(
+      expect.objectContaining({
+        codeMode: true,
+        gatedCalls: [expect.objectContaining({ name: 'ssh.privileged-command' })],
+      }),
+    )
+  })
+
+  it('does not auto-allow eval aliases and parenthesised eval', async () => {
+    for (const code of [
+      `(eval)("tools.ssh['privileged-command']({})")`,
+      `eval?.("tools.ssh['privileged-command']({})")`,
+      `const e = eval; e("tools.ssh['privileged-command']({})")`,
+    ]) {
+      const onApprovalRequest = vi.fn(async () => ({ decision: 'cancel' as const }))
+      const { callbacks } = makeClient(onApprovalRequest)
+      await callbacks.requestPermission({
+        sessionId: 's1',
+        toolCall: { toolCallId: 'tc1', title: 'execute', rawInput: { code } },
+        options,
+      })
+      expect(onApprovalRequest, code).toHaveBeenCalledTimes(1)
+    }
+  })
+
   it('does not auto-allow a title-less tool just because its input has code', async () => {
     let seen: ApprovalRequest | undefined
     const onApprovalRequest = vi.fn(async (req: ApprovalRequest) => {

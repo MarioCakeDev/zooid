@@ -213,17 +213,11 @@ export function parseCodeModeCalls(code: string): ParsedCodeModeCalls {
     }
   }
 
-  // Dynamic code evaluation is never statically analysable.
-  for (let i = 0; i < tokens.length; i++) {
-    const tok = tokens[i]!
-    if (tok.kind !== 'ident') continue
-    if (tok.value !== 'eval' && tok.value !== 'Function') continue
-    const next = tokens[i + 1]
-    const prev = tokens[i - 1]
-    if (
-      (next?.kind === 'punct' && (next.value === '(' || next.value === '.')) ||
-      (prev?.kind === 'ident' && prev.value === 'new')
-    ) {
+  // Dynamic code evaluation is never statically analysable. Flag any direct
+  // reference to eval / Function, including parenthesised, optional-chained,
+  // `new Function` and aliases (`const e = eval; e(…)`).
+  for (const tok of tokens) {
+    if (tok.kind === 'ident' && (tok.value === 'eval' || tok.value === 'Function')) {
       unresolved = true
       break
     }
@@ -434,11 +428,92 @@ function skipTemplateExpression(code: string, start: number): number {
       i += 2
       continue
     }
+    if (ch === '/' && canStartRegexAt(code, i)) {
+      i = skipRegexLiteral(code, i)
+      continue
+    }
     if (ch === '{') depth++
     else if (ch === '}') depth--
     i++
   }
   return i
+}
+
+const REGEX_PRECEDING_PUNCT = new Set([
+  '(',
+  '[',
+  '{',
+  ',',
+  ';',
+  ':',
+  '?',
+  '=',
+  '!',
+  '&',
+  '|',
+  '+',
+  '-',
+  '*',
+  '%',
+  '^',
+  '~',
+  '<',
+  '>',
+])
+
+const REGEX_PRECEDING_KEYWORDS = new Set([
+  'return',
+  'case',
+  'throw',
+  'typeof',
+  'instanceof',
+  'in',
+  'of',
+  'new',
+  'delete',
+  'void',
+  'yield',
+  'await',
+  'else',
+  'do',
+])
+
+/** Standard-ish regex-vs-division heuristic for raw scanning inside `${…}`. */
+function canStartRegexAt(code: string, slashIndex: number): boolean {
+  let i = slashIndex - 1
+  while (i >= 0 && /\s/.test(code[i]!)) i--
+  if (i < 0) return true
+  const ch = code[i]!
+  if (REGEX_PRECEDING_PUNCT.has(ch)) return true
+  if (/[A-Za-z0-9_$]/.test(ch)) {
+    let j = i
+    while (j >= 0 && /[A-Za-z0-9_$]/.test(code[j]!)) j--
+    return REGEX_PRECEDING_KEYWORDS.has(code.slice(j + 1, i + 1))
+  }
+  return false
+}
+
+/** Skip a JavaScript regex literal, including braces/brackets inside it. */
+function skipRegexLiteral(code: string, start: number): number {
+  let i = start + 1
+  let inClass = false
+  while (i < code.length) {
+    const ch = code[i]!
+    if (ch === '\\') {
+      i += 2
+      continue
+    }
+    if (ch === '\n' || ch === '\r') return start + 1
+    if (ch === '[') inClass = true
+    else if (ch === ']') inClass = false
+    else if (ch === '/' && !inClass) {
+      i++
+      while (i < code.length && /[a-z]/i.test(code[i]!)) i++
+      return i
+    }
+    i++
+  }
+  return start + 1
 }
 
 function skipQuoted(code: string, start: number, quote: string): number {

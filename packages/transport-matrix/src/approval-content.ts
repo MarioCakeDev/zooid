@@ -99,7 +99,7 @@ export function boundApprovalContent(
   }
   // Raw JSON size gives a safe upper bound for the Matrix event content; the
   // wrapper adds only a few hundred bytes, well inside the 16 KiB headroom.
-  for (let guard = 0; guard < 64; guard++) {
+  for (let guard = 0; guard < 128; guard++) {
     const serialised = JSON.stringify(copy)
     const size = utf8Bytes(serialised ?? '')
     if (size <= maxBytes) break
@@ -107,10 +107,11 @@ export function boundApprovalContent(
     if (!slot || slot.bytes <= 64) break
     const overflow = size - maxBytes
     const shrink = Math.max(overflow + 256, Math.ceil(slot.bytes * 0.25), 64)
-    const target = slot.bytes - shrink
-    if (target < 64) break
+    let target = slot.bytes - shrink
+    if (target < 160) target = Math.min(160, Math.max(32, Math.floor(slot.bytes / 2)))
+    if (target >= slot.bytes) break
     const next = truncateUtf8(slot.value, target)
-    if (next === slot.value) break
+    if (next === slot.value || utf8Bytes(next) >= slot.bytes) break
     slot.set(next)
   }
   return copy
