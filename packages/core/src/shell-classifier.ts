@@ -1396,10 +1396,59 @@ function classifyArgv(
 
   if (base === 'journalctl') {
     const mutating = ['--vacuum-size', '--vacuum-time', '--vacuum-files', '--rotate', '--flush', '--sync', '--relinquish-var', '--smart-relinquish-var', '--setup-keys', '--update-catalog']
-    if (args.some((arg) => mutating.some((opt) => isLongOptionPrefix(arg, opt)))) {
-      return result('L1', 'L1:journalctl-mutate', 'journalctl maintenance operation mutates the journal')
+    let combined: InternalResult = result('L0', 'L0:journalctl', 'journalctl reads the journal')
+    for (let i = 0; i < args.length; i++) {
+      const arg = args[i]!
+      if (mutating.some((opt) => isLongOptionPrefix(arg, opt))) {
+        combined = maxTier(
+          combined,
+          result('L1', 'L1:journalctl-mutate', 'journalctl maintenance operation mutates the journal'),
+        )
+        continue
+      }
+      if (isLongOptionPrefix(arg, '--cursor-file')) {
+        const eq = arg.indexOf('=')
+        let target: string | undefined
+        if (eq >= 0) {
+          target = arg.slice(eq + 1)
+        } else {
+          target = args[i + 1]
+          if (target !== undefined) i++
+        }
+        if (!target) {
+          return unknown(
+            'unknown:journalctl-cursor-file',
+            'journalctl --cursor-file without a statically known destination',
+          )
+        }
+        if (isRelativeTraversalPath(target)) {
+          return result(
+            'L2',
+            'L2:relative-traversal',
+            `journalctl --cursor-file to relative path with ".." (${target}) cannot be safely classified`,
+          )
+        }
+        if (isBlockDevicePath(target)) {
+          return result(
+            'deny',
+            'deny:write-block-device',
+            `journalctl --cursor-file to block device ${target}`,
+          )
+        }
+        if (isProtectedWritePath(target) || isRootPath(target)) {
+          return result(
+            'L2',
+            'L2:protected-path',
+            `journalctl --cursor-file under protected path ${target}`,
+          )
+        }
+        combined = maxTier(
+          combined,
+          result('L1', 'L1:journalctl-cursor-file', 'journalctl --cursor-file writes a cursor file'),
+        )
+      }
     }
-    return result('L0', 'L0:journalctl', 'journalctl reads the journal')
+    return combined
   }
 
   if (base === 'service') {
@@ -1463,66 +1512,128 @@ function classifyArgv(
   }
 
   if (base === 'sort') {
-    for (let i = 0; i < args.length; i++) {
-      const arg = args[i]!
-      if (isLongOptionPrefix(arg, '--compress-program')) {
-        return unknown(
-          'unknown:sort-compress-program',
-          'sort --compress-program executes an external program',
-        )
-      }
-      let writes = false
-      let target: string | undefined
-      if (arg === '-o') {
-        writes = true
-        target = args[i + 1]
-      } else if (isLongOptionPrefix(arg, '--output')) {
-        writes = true
-        const eq = arg.indexOf('=')
-        target = eq >= 0 ? arg.slice(eq + 1) : args[i + 1]
-      } else if (arg.startsWith('-') && !arg.startsWith('--')) {
-        const idx = arg.indexOf('o', 1)
-        if (idx >= 0) {
-          writes = true
-          const rest = arg.slice(idx + 1)
-          target = rest.length > 0 ? rest : args[i + 1]
-        }
-      }
-      if (!writes) continue
-      if (!target) {
-        return unknown('unknown:sort-output', 'sort -o without a statically known destination')
-      }
+    let combined: InternalResult = result('L0', 'L0:sort', 'sort is read-only')
+    const classifyWriteTarget = (
+      target: string,
+      kind: 'output' | 'temp',
+    ): InternalResult => {
+      const label = kind === 'output' ? 'output' : 'temporary directory'
       if (isRelativeTraversalPath(target)) {
         return result(
           'L2',
           'L2:relative-traversal',
-          `sort output to relative path with ".." (${target}) cannot be safely classified`,
+          `sort ${label} to relative path with ".." (${target}) cannot be safely classified`,
         )
       }
       if (isBlockDevicePath(target)) {
-        return result('deny', 'deny:write-block-device', `sort output to block device ${target}`)
+        return result('deny', 'deny:write-block-device', `sort ${label} to block device ${target}`)
       }
       if (isProtectedWritePath(target) || isRootPath(target)) {
-        return result('L2', 'L2:protected-path', `sort output under protected path ${target}`)
+        return result('L2', 'L2:protected-path', `sort ${label} under protected path ${target}`)
       }
-      return result('L1', 'L1:sort-output', 'sort -o writes a file')
+      return kind === 'output'
+        ? result('L1', 'L1:sort-output', 'sort -o writes a file')
+        : result('L1', 'L1:sort-temp-dir', 'sort -T creates temporary files')
     }
-    return result('L0', 'L0:sort', 'sort is read-only')
+    for (let i = 0; i < args.length; i++) {
+      const arg = args[i]!
+      if (arg === '--') break
+      if (isLongOptionPrefix(arg, '--compress-program')) {
+        return combine(
+          combined,
+          unknown(
+            'unknown:sort-compress-program',
+            'sort --compress-program executes an external program',
+          ),
+        )
+      }
+      let hasOut = false
+      let outTarget: string | undefined
+      let hasTemp = false
+      let tempTarget: string | undefined
+      if (isLongOptionPrefix(arg, '--output')) {
+        hasOut = true
+        const eq = arg.indexOf('=')
+        outTarget = eq >= 0 ? arg.slice(eq + 1) : args[i + 1]
+      } else if (isLongOptionPrefix(arg, '--temporary-directory')) {
+        hasTemp = true
+        const eq = arg.indexOf('=')
+        tempTarget = eq >= 0 ? arg.slice(eq + 1) : args[i + 1]
+      } else if (arg.startsWith('-') && !arg.startsWith('--') && arg !== '-') {
+        // Parse short option clusters sequentially. Options taking a value
+        // (k, t, S, y) consume the rest of the cluster or the next argument;
+        // -o and -T take a destination path.
+        for (let j = 1; j < arg.length; j++) {
+          const ch = arg[j]!
+          const rest = arg.slice(j + 1)
+          if (ch === 'o') {
+            hasOut = true
+            outTarget = rest.length > 0 ? rest : args[i + 1]
+            break
+          }
+          if (ch === 'T') {
+            hasTemp = true
+            tempTarget = rest.length > 0 ? rest : args[i + 1]
+            break
+          }
+          if (ch === 'k' || ch === 't' || ch === 'S') {
+            if (rest.length === 0) i++
+            break
+          }
+        }
+      }
+      if (hasOut) {
+        if (!outTarget) {
+          return unknown('unknown:sort-output', 'sort -o without a statically known destination')
+        }
+        combined = maxTier(combined, classifyWriteTarget(outTarget, 'output'))
+      }
+      if (hasTemp) {
+        if (!tempTarget) {
+          return unknown(
+            'unknown:sort-temp-dir',
+            'sort -T without a statically known directory',
+          )
+        }
+        combined = maxTier(combined, classifyWriteTarget(tempTarget, 'temp'))
+      }
+    }
+    return combined
   }
 
   if (base === 'date') {
     let setting = false
     for (let i = 0; i < args.length; i++) {
       const arg = args[i]!
-      if (arg === '-s' || isLongOptionPrefix(arg, '--set')) {
+      if (isLongOptionPrefix(arg, '--set')) {
         setting = true
         break
       }
-      if (['-d', '--date', '-r', '--reference', '-f', '--file'].includes(arg)) {
+      if (['--date', '--reference', '--file'].includes(arg)) {
         i++
         continue
       }
       if (arg.startsWith('--date=') || arg.startsWith('--reference=') || arg.startsWith('--file=')) continue
+      if (arg.startsWith('-') && !arg.startsWith('--') && arg !== '-') {
+        for (let j = 1; j < arg.length; j++) {
+          const ch = arg[j]!
+          const rest = arg.slice(j + 1)
+          if (ch === 's') {
+            setting = true
+            break
+          }
+          if (ch === 'I') {
+            // Optional attached format (e.g. -Iseconds); not a set.
+            break
+          }
+          if (ch === 'd' || ch === 'r' || ch === 'f') {
+            if (rest.length === 0) i++
+            break
+          }
+        }
+        if (setting) break
+        continue
+      }
       if (!arg.startsWith('-') && !arg.startsWith('+')) {
         setting = true
         break
@@ -1533,8 +1644,15 @@ function classifyArgv(
   }
 
   if (base === 'hostname') {
-    const setting =
-      args.some((arg) => !arg.startsWith('-') || arg === '-F' || isLongOptionPrefix(arg, '--file'))
+    const setting = args.some(
+      (arg) =>
+        !arg.startsWith('-') ||
+        isLongOptionPrefix(arg, '--file') ||
+        (arg.startsWith('-') &&
+          !arg.startsWith('--') &&
+          arg !== '-' &&
+          arg.slice(1).includes('F')),
+    )
     if (setting) return result('L1', 'L1:hostname-set', 'setting the hostname is a mutation')
     return result('L0', 'L0:hostname', 'hostname display is read-only')
   }
