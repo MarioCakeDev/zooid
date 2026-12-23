@@ -1,4 +1,11 @@
 import type { AcpAgentSpec } from './acp-types.js'
+import type { ApprovalConfig } from './approval-types.js'
+
+export type {
+  ApprovalConfig,
+  ApprovalPolicyRuleConfig,
+  ApprovalPosture,
+} from './approval-types.js'
 
 /**
  * One classified line of agent stdout. Currently unused (legacy adapter
@@ -377,6 +384,8 @@ export interface ZooidConfig {
   announce?: AnnounceConfig
   /** Optional. Map of trigger name → trigger. Empty map when the block is absent. */
   triggers: Record<string, TriggerConfig>
+  /** Optional daemon-side SSH approval gate configuration. */
+  approvals?: ApprovalConfig
 }
 
 export interface CliFlags {

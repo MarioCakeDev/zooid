@@ -2,6 +2,11 @@ import { existsSync } from 'node:fs'
 import { isAbsolute, join, resolve as pathResolve } from 'node:path'
 import { parse } from 'yaml'
 import type { AcpAgentSpec } from './acp-types.js'
+import type {
+  ApprovalConfig,
+  ApprovalPolicyRuleConfig,
+  ApprovalPosture,
+} from './approval-types.js'
 import { isPreset } from '@zooid/acp-client'
 import { interpolateEnv, interpolateString } from './env-interpolation.js'
 import { isContainerRuntime, resolveAgentRuntime } from './runtime-resolve.js'
@@ -1452,6 +1457,148 @@ function zooidHooks(raw: Record<string, unknown>): { pre_turn?: string; post_tur
   return out
 }
 
+function parseApprovalRule(
+  path: string,
+  raw: unknown,
+): ApprovalPolicyRuleConfig {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error(`${path}: must be a mapping`)
+  }
+  const r = raw as Record<string, unknown>
+  const out: ApprovalPolicyRuleConfig = {}
+  for (const key of Object.keys(r)) {
+    if (key !== 'posture' && key !== 'extra_l0') {
+      throw new Error(`${path}.${key}: unknown field (allowed: posture, extra_l0)`)
+    }
+  }
+  if (r.posture !== undefined) {
+    if (r.posture !== 'strict' && r.posture !== 'standard' && r.posture !== 'permissive') {
+      throw new Error(
+        `${path}.posture: must be "strict", "standard" or "permissive" (got ${JSON.stringify(r.posture)})`,
+      )
+    }
+    out.posture = r.posture as ApprovalPosture
+  }
+  if (r.extra_l0 !== undefined) {
+    if (!Array.isArray(r.extra_l0)) {
+      throw new Error(`${path}.extra_l0: must be a list of command names`)
+    }
+    const names: string[] = []
+    r.extra_l0.forEach((value, index) => {
+      if (typeof value !== 'string' || !/^[A-Za-z0-9._-]+$/.test(value)) {
+        throw new Error(
+          `${path}.extra_l0[${index}]: must be a command basename (got ${JSON.stringify(value)})`,
+        )
+      }
+      if (!names.includes(value)) names.push(value)
+    })
+    out.extra_l0 = names
+  }
+  return out
+}
+
+function parseApprovalRules(
+  path: string,
+  raw: unknown,
+): Record<string, ApprovalPolicyRuleConfig> {
+  if (raw === undefined) return {}
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error(`${path}: must be a mapping`)
+  }
+  const out: Record<string, ApprovalPolicyRuleConfig> = {}
+  for (const [name, value] of Object.entries(raw as Record<string, unknown>)) {
+    if (name.length === 0) throw new Error(`${path}: rule names must be non-empty`)
+    out[name] = parseApprovalRule(`${path}.${name}`, value)
+  }
+  return out
+}
+
+function parseApprovals(raw: unknown): ApprovalConfig {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error('approvals: must be a mapping')
+  }
+  const r = raw as Record<string, unknown>
+  const allowed = new Set([
+    'owners',
+    'broker_url',
+    'broker_name',
+    'grant_ttl_seconds',
+    'prompt_timeout_seconds',
+    'profiles',
+    'agents',
+  ])
+  for (const key of Object.keys(r)) {
+    if (!allowed.has(key)) {
+      throw new Error(
+        `approvals.${key}: unknown field (allowed: ${[...allowed].join(', ')})`,
+      )
+    }
+  }
+  let owners: string[] = []
+  if (r.owners !== undefined) {
+    if (!Array.isArray(r.owners)) {
+      throw new Error('approvals.owners: must be an array of Matrix user IDs')
+    }
+    const dedup = new Set<string>()
+    r.owners.forEach((value, index) => {
+      if (typeof value !== 'string' || !MATRIX_USER_ID_RE.test(value)) {
+        throw new Error(
+          `approvals.owners[${index}]: must look like @localpart:server (got ${JSON.stringify(value)})`,
+        )
+      }
+      dedup.add(value)
+    })
+    owners = [...dedup]
+  }
+  let brokerUrl: string | undefined
+  if (r.broker_url !== undefined) {
+    if (typeof r.broker_url !== 'string' || r.broker_url.trim().length === 0) {
+      throw new Error('approvals.broker_url: must be a non-empty URL')
+    }
+    let parsed: URL
+    try {
+      parsed = new URL(r.broker_url)
+    } catch {
+      throw new Error(`approvals.broker_url: invalid URL ${JSON.stringify(r.broker_url)}`)
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      throw new Error('approvals.broker_url: must use http:// or https://')
+    }
+    brokerUrl = r.broker_url
+  }
+  let brokerName = 'ssh'
+  if (r.broker_name !== undefined) {
+    if (typeof r.broker_name !== 'string' || !/^[A-Za-z0-9._-]+$/.test(r.broker_name)) {
+      throw new Error(
+        `approvals.broker_name: must be a non-empty tool namespace (got ${JSON.stringify(r.broker_name)})`,
+      )
+    }
+    brokerName = r.broker_name
+  }
+  const parseSeconds = (key: string, dflt: number): number => {
+    const value = r[key]
+    if (value === undefined) return dflt
+    if (typeof value !== 'number' || !Number.isInteger(value) || value <= 0) {
+      throw new Error(`approvals.${key}: must be a positive integer number of seconds`)
+    }
+    return value
+  }
+  const grantTtl = parseSeconds('grant_ttl_seconds', 900)
+  const promptTimeout = parseSeconds('prompt_timeout_seconds', 120)
+  const profiles = parseApprovalRules('approvals.profiles', r.profiles)
+  const agents = parseApprovalRules('approvals.agents', r.agents)
+  const out: ApprovalConfig = {
+    owners,
+    broker_name: brokerName,
+    grant_ttl_seconds: grantTtl,
+    prompt_timeout_seconds: promptTimeout,
+    profiles,
+    agents,
+  }
+  if (brokerUrl !== undefined) out.broker_url = brokerUrl
+  return out
+}
+
 export function loadZooidConfig(
   yamlText: string,
   opts: LoadZooidConfigOptions = {},
@@ -1530,6 +1677,9 @@ export function loadZooidConfig(
     agents,
     hooks,
     triggers,
+  }
+  if (r.approvals !== undefined) {
+    cfg.approvals = parseApprovals(r.approvals)
   }
   if (workstation !== undefined) cfg.workstation = workstation
   const announce = parseAnnounceConfig(r.announce, 'announce', true)

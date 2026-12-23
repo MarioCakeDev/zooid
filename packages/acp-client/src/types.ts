@@ -186,6 +186,20 @@ export interface ApprovalToolCall {
   rawArgs?: string
 }
 
+export type AcpMcpServerSpec =
+  | {
+      name: string
+      command: string
+      args: string[]
+      env: Array<{ name: string; value: string }>
+    }
+  | {
+      type: 'http'
+      name: string
+      url: string
+      headers: Array<{ name: string; value: string }>
+    }
+
 export interface ApprovalRequest {
   sessionId: string
   toolCallId: string

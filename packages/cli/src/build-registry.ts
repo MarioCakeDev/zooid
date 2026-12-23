@@ -11,7 +11,9 @@ import {
   type AcpRuntime,
   type AgentConfig,
   type ApprovalCorrelator,
+  type ApprovalGate,
   type ContextSpawnFactory,
+  type ExtraMcpSpawnFactory,
   type MountConfig,
   type RuntimeKind,
   type TapEvent,
@@ -74,6 +76,10 @@ export interface BuildAcpRegistryOptions {
    * Defaults to `console.log`. Tests pass a capture array.
    */
   log?: (line: string) => void
+  /** Daemon-side approval gate; with sshBroker, adds the per-session SSH MCP endpoint. */
+  approvalGate?: ApprovalGate
+  /** Remote SSH broker MCP endpoint injected into matrix-bound agents' ACP sessions. */
+  sshBroker?: { url: string; name?: string }
 }
 
 type ImageProvenance = 'agent' | 'workforce' | `preset:${PresetName}` | 'unresolved'
@@ -303,6 +309,7 @@ export function buildAcpRegistry(
   }
 
   const contextSpawns = buildContextSpawns(cfg, opts)
+  const extraMcpSpawns = buildExtraMcpSpawns(cfg, opts)
 
   // Extensions run in the agent process (rather than an MCP child), so all
   // context-enabled agents inherit the daemon socket address directly.
@@ -351,11 +358,46 @@ export function buildAcpRegistry(
     onLifecycle: opts.onLifecycle,
     agentsDir: opts.agentsDir,
     contextSpawns,
+    extraMcpSpawns,
     onSessionEstablished: (agentName, sessionKey, sessionId) =>
       opts.contextSpawnRegistry?.linkSession(agentName, sessionKey, sessionId),
-    onSessionEnded: (agentName, sessionKey) =>
-      opts.contextSpawnRegistry?.releaseSession(agentName, sessionKey),
+    onSessionEnded: (agentName, sessionKey) => {
+      opts.contextSpawnRegistry?.releaseSession(agentName, sessionKey)
+      opts.approvalGate?.revokeSessionTokens(agentName, sessionKey)
+    },
   })
+}
+
+function buildExtraMcpSpawns(
+  cfg: ZooidConfig,
+  opts: BuildAcpRegistryOptions,
+): Record<string, ExtraMcpSpawnFactory | undefined> | undefined {
+  if (!opts.approvalGate || !opts.sshBroker) return undefined
+  const gate = opts.approvalGate
+  const broker = opts.sshBroker
+  const brokerName = broker.name ?? cfg.approvals?.broker_name ?? 'ssh'
+  const result: Record<string, ExtraMcpSpawnFactory | undefined> = {}
+  for (const [name, agent] of Object.entries(cfg.agents)) {
+    if (!agent.matrix) {
+      result[name] = undefined
+      continue
+    }
+    result[name] = async (threadRoot, channelId, sessionKey) => {
+      const sessionToken = gate.issueSessionToken({
+        agentName: name,
+        roomId: channelId ?? threadRoot,
+        threadRoot,
+        sessionKey: sessionKey ?? threadRoot,
+      })
+      return {
+        type: 'http',
+        name: brokerName,
+        url: broker.url,
+        headers: [{ name: 'Authorization', value: `Bearer ${sessionToken}` }],
+      }
+    }
+  }
+  return result
 }
 
 function buildContextSpawns(
