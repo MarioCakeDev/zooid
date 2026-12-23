@@ -870,6 +870,22 @@ function unescapeJsString(input: string): string {
     i++
     if (i >= input.length) break
     const esc = input[i]!
+    // Legacy octal escapes (`\55`, `\160`, `\163`, …) are valid in
+    // non-strict scripts and must decode to the same characters Node runs.
+    if (esc >= '0' && esc <= '7') {
+      if (esc === '0' && !/[0-7]/.test(input[i + 1] ?? '')) {
+        out += '\0'
+        continue
+      }
+      let octal = esc
+      const maxDigits = esc <= '3' ? 3 : 2
+      while (octal.length < maxDigits && /[0-7]/.test(input[i + 1] ?? '')) {
+        i++
+        octal += input[i]!
+      }
+      out += String.fromCharCode(parseInt(octal, 8))
+      continue
+    }
     switch (esc) {
       case 'n':
         out += '\n'
@@ -889,10 +905,9 @@ function unescapeJsString(input: string): string {
       case 'v':
         out += '\v'
         break
-      case '0':
-        out += '\0'
-        break
       case '\n':
+      case '\u2028':
+      case '\u2029':
         break
       case '\r':
         if (input[i + 1] === '\n') i++

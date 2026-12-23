@@ -366,6 +366,22 @@ describe('parseCodeModeCalls', () => {
     expect(parseCodeModeCalls(ambiguous).unresolved).toBe(true)
   })
 
+  it('decodes legacy octal and U+2028/U+2029 line-continuation string escapes', () => {
+    for (const code of [
+      'tools.ssh["privileged\\55command"]({ profile: "oracle", command: "id -u" })',
+      'tools.ssh["\\160rivileged-command"]({ profile: "oracle", command: "id -u" })',
+      'tools["\\163sh"]["privileged-command"]({ profile: "oracle", command: "id -u" })',
+      'const { "privileged\\55command": p } = tools.ssh; await p({ profile: "oracle", command: "id -u" });',
+      'tools.ssh["p\\\u2028rivileged-command"]({ profile: "oracle", command: "id -u" })',
+      'tools.ssh["p\\\u2029rivileged-command"]({ profile: "oracle", command: "id -u" })',
+      'tools.ssh[`privileged\\\u2028-command`]({ profile: "oracle", command: "id -u" })',
+    ]) {
+      const parsed = parseCodeModeCalls(code)
+      expect(parsed.calls.map((c) => c.name), code).toContain('ssh.privileged-command')
+      expect(parsed.unresolved, code).toBe(false)
+    }
+  })
+
   it('fails closed on slash after contextual identifier of', () => {
     for (const code of [
       'let of = 4; const q = of / 2; await tools.ssh["privileged-command"]({ profile: "oracle", command: "id -u" }); const z = 3 / 4;',

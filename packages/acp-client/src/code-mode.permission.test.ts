@@ -314,6 +314,27 @@ describe('Code Mode permission interception', () => {
     }
   })
 
+  it('does not auto-allow octal or line-continuation string escape bypasses', async () => {
+    for (const code of [
+      'tools.ssh["privileged\\55command"]({ profile: "oracle", command: "id -u" })',
+      'tools.ssh["\\160rivileged-command"]({ profile: "oracle", command: "id -u" })',
+      'tools["\\163sh"]["privileged-command"]({ profile: "oracle", command: "id -u" })',
+      'const { "privileged\\55command": p } = tools.ssh; await p({ profile: "oracle", command: "id -u" });',
+      'tools.ssh["p\\\u2028rivileged-command"]({ profile: "oracle", command: "id -u" })',
+      'tools.ssh["p\\\u2029rivileged-command"]({ profile: "oracle", command: "id -u" })',
+      'tools.ssh[`privileged\\\u2028-command`]({ profile: "oracle", command: "id -u" })',
+    ]) {
+      const onApprovalRequest = vi.fn(async () => ({ decision: 'cancel' as const }))
+      const { callbacks } = makeClient(onApprovalRequest)
+      await callbacks.requestPermission({
+        sessionId: 's1',
+        toolCall: { toolCallId: 'tc1', title: 'execute', rawInput: { code } },
+        options,
+      })
+      expect(onApprovalRequest, code).toHaveBeenCalledTimes(1)
+    }
+  })
+
   it('does not auto-allow escaped or long-leading-zero tool/eval names', async () => {
     for (const code of [
       '\\u{00000000000000000000074}ools.ssh["privileged-command"]({ profile: "oracle", command: "id -u" })',
