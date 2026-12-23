@@ -46,7 +46,7 @@ describe('boundApprovalContent', () => {
     for (const call of calls) expect(call).not.toHaveProperty('rawArgs')
   })
 
-  it('bounds many calls and many small tool_input strings', () => {
+  it('bounds many calls and many small tool_input strings without silent trimming', () => {
     for (const [count, length] of [
       [300, 200],
       [500, 100],
@@ -67,6 +67,14 @@ describe('boundApprovalContent', () => {
       expect(jsonBytes(bounded), `${count}x${length}`).toBeLessThanOrEqual(
         APPROVAL_EVENT_CONTENT_MAX_BYTES,
       )
+      const shown = Array.isArray(bounded.gated_calls) ? bounded.gated_calls.length : 0
+      const total =
+        typeof bounded.gated_calls_total === 'number' ? bounded.gated_calls_total : shown
+      const omitted =
+        typeof bounded.gated_calls_omitted === 'number' ? bounded.gated_calls_omitted : 0
+      expect(total, `${count}x${length}`).toBe(count)
+      expect(omitted, `${count}x${length}`).toBe(count - shown)
+      if (shown < count) expect(shown).toBeGreaterThan(0)
     }
 
     const smallValues: Record<string, string> = {}
@@ -77,6 +85,25 @@ describe('boundApprovalContent', () => {
       tool_input: smallValues,
     })
     expect(jsonBytes(bounded)).toBeLessThanOrEqual(APPROVAL_EVENT_CONTENT_MAX_BYTES)
+    expect(JSON.stringify(bounded)).toContain('__truncated__')
+  })
+
+  it('bounds large option names', () => {
+    const bounded = boundApprovalContent({
+      approval_id: 'a1',
+      tool_title: 'bash',
+      options: [
+        {
+          optionId: 'allow_once',
+          name: 'x'.repeat(60_000),
+          kind: 'allow_once',
+        },
+      ],
+    })
+    expect(jsonBytes(bounded)).toBeLessThanOrEqual(APPROVAL_EVENT_CONTENT_MAX_BYTES)
+    const options = bounded.options as Array<Record<string, unknown>>
+    expect(options[0]!.optionId).toBe('allow_once')
+    expect(JSON.stringify(options[0]!.name)).toContain('truncated')
   })
 
   it('leaves a normal approval content untouched', () => {

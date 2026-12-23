@@ -433,13 +433,20 @@ function renderCodeModeApproval(
   code: string,
 ): string {
   const gated = readGatedCalls(content)
+  const totalGated =
+    typeof content.gated_calls_total === 'number' &&
+    Number.isFinite(content.gated_calls_total) &&
+    content.gated_calls_total >= gated.length
+      ? Math.floor(content.gated_calls_total)
+      : gated.length
+  const omittedGated = Math.max(0, totalGated - gated.length)
   const sections: string[] = []
   let header: string
 
-  if (gated.length === 0) {
+  if (totalGated === 0) {
     const label = displayToolName(title ?? 'execute')
     header = `🔐 ${who} wants to run a Code Mode script (${label}) — react 👍/👎`
-  } else if (gated.length === 1) {
+  } else if (totalGated === 1 && gated.length === 1) {
     const call = gated[0]!
     const where = call.profile ? ` on ${call.profile}` : ''
     const verb = nestedVerb(call)
@@ -456,16 +463,26 @@ function renderCodeModeApproval(
       const detail = renderGatedCallDetails(call)
       if (detail) sections.push(detail)
     }
+  } else if (gated.length === 0) {
+    header = `🔐 ${who} wants to run ${totalGated} gated calls (details omitted by the Matrix approval event size limit) — react 👍/👎`
   } else {
     const names = gated
       .map((call) => `${call.name}${call.profile ? ` on ${call.profile}` : ''}`)
       .join(', ')
-    header = `🔐 ${who} wants to run ${gated.length} gated calls: ${names} — react 👍/👎`
+    header =
+      omittedGated > 0
+        ? `🔐 ${who} wants to run ${totalGated} gated calls (${gated.length} shown): ${names} — react 👍/👎`
+        : `🔐 ${who} wants to run ${gated.length} gated calls: ${names} — react 👍/👎`
     for (const call of gated) {
       const where = call.profile ? ` on ${call.profile}` : ''
       const detail = renderGatedCallDetails(call)
       sections.push(detail ? `${call.name}${where}:\n${detail}` : `${call.name}${where}`)
     }
+  }
+  if (omittedGated > 0) {
+    sections.push(
+      `… ${omittedGated} more gated calls omitted by the Matrix approval event size limit`,
+    )
   }
 
   const script = capTextBytes(code, APPROVAL_PAYLOAD_MAX_BYTES)

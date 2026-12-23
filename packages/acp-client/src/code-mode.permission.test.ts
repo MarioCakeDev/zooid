@@ -164,6 +164,25 @@ describe('Code Mode permission interception', () => {
     for (const code of [
       'const out = `${(() => { if (false) /}/.test("a"); })() || await tools.ssh["privileged-command"]({ profile: "oracle", command: "id -u" })}`;',
       'const out = `${(() => { if (false) {} /}/.test("a"); })() || await tools.ssh["privileged-command"]({ profile: "oracle", command: "id -u" })}`;',
+      'const out = `${(() => {\n  // comment\n  /}x/.test("}x");\n  return false;\n})() || await tools.ssh["privileged-command"]({ profile: "oracle", command: "id -u" })}`;',
+    ]) {
+      const onApprovalRequest = vi.fn(async () => ({ decision: 'cancel' as const }))
+      const { callbacks } = makeClient(onApprovalRequest)
+      await callbacks.requestPermission({
+        sessionId: 's1',
+        toolCall: { toolCallId: 'tc1', title: 'execute', rawInput: { code } },
+        options,
+      })
+      expect(onApprovalRequest, code).toHaveBeenCalledTimes(1)
+    }
+  })
+
+  it('does not auto-allow escaped or long-leading-zero tool/eval names', async () => {
+    for (const code of [
+      '\\u{00000000000000000000074}ools.ssh["privileged-command"]({ profile: "oracle", command: "id -u" })',
+      'tools.ssh["privileged\\u{000000000000002d}command"]({ profile: "oracle", command: "id -u" })',
+      'ev\\u{0000000000000061}l("x")',
+      'const r = (() => { if (false) {} /`/.test("x"); return false })();\nawait tools.ssh["privileged-command"]({ profile: "oracle", command: "id -u" });',
     ]) {
       const onApprovalRequest = vi.fn(async () => ({ decision: 'cancel' as const }))
       const { callbacks } = makeClient(onApprovalRequest)

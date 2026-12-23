@@ -30,6 +30,7 @@ import {
   DIFF_PARAM_KEYS,
   type TurnToolEntry,
 } from './event-encoders.js'
+import { boundApprovalContent } from './approval-content.js'
 
 describe('toToolCallBody', () => {
   it('maps required + optional fields with snake_case keys', () => {
@@ -620,6 +621,24 @@ describe('toActivityNoticeBody', () => {
     expect(body).toContain('Code Mode script:')
     expect(body).toContain(script)
     expect(body).not.toContain('[truncated')
+  })
+
+  it('shows the full gated-call count and omitted marker when bounded content trims calls', () => {
+    const bounded = boundApprovalContent({
+      code_mode: true,
+      tool_title: 'execute',
+      tool_input: { code: 'await Promise.all(calls)' },
+      gated_calls: Array.from({ length: 1000 }, (_, index) => ({
+        server: 'ssh',
+        tool: 'privileged-command',
+        name: 'ssh.privileged-command',
+        input: { profile: `host-${index}`, command: 'x'.repeat(40) },
+      })),
+    })
+    const body = toActivityNoticeBody('dev.zooid.approval_request', bounded, 'infra')
+    expect(body).toContain('wants to run 1000 gated calls')
+    expect(body).toContain('more gated calls omitted by the Matrix approval event size limit')
+    expect(body).not.toContain('wants to run 250 gated calls')
   })
 
   it('does not treat a title-less tool with a code input as Code Mode', () => {

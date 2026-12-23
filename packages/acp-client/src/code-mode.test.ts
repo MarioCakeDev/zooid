@@ -170,6 +170,39 @@ describe('parseCodeModeCalls', () => {
     }
   })
 
+  it('ignores line comments when classifying regex vs division in template expressions', () => {
+    const code = 'const out = `${(() => {\n  // comment\n  /}x/.test("}x");\n  return false;\n})() || await tools.ssh["privileged-command"]({ profile: "oracle", command: "id -u" })}`;'
+    const parsed = parseCodeModeCalls(code)
+    expect(parsed.calls.map((c) => c.name)).toEqual(['ssh.privileged-command'])
+  })
+
+  it('fails closed on top-level regex after ) or } containing quotes or backticks', () => {
+    for (const code of [
+      'const r = (() => { if (false) {} /`/.test("x"); return false })();\nawait tools.ssh["privileged-command"]({ profile: "oracle", command: "id -u" });',
+      'const r = (() => { if (false) {} /"/.test("x"); return false })();\nawait tools.ssh["privileged-command"]({ profile: "oracle", command: "id -u" });',
+    ]) {
+      expect(parseCodeModeCalls(code).unresolved, code).toBe(true)
+    }
+  })
+
+  it('decodes long leading-zero unicode escapes in identifiers and tool keys', () => {
+    expect(parseCodeModeCalls('ev\\u{0000000000000061}l("x")').unresolved).toBe(true)
+    const keyCall = parseCodeModeCalls(
+      'tools.ssh["privileged\\u{000000000000002d}command"]({ profile: "oracle", command: "id -u" })',
+    )
+    expect(keyCall.unresolved).toBe(false)
+    expect(keyCall.calls.map((c) => c.name)).toEqual(['ssh.privileged-command'])
+    const toolsCall = parseCodeModeCalls(
+      '\\u{00000000000000000000074}ools.ssh["privileged-command"]({ profile: "oracle", command: "id -u" })',
+    )
+    expect(toolsCall.unresolved).toBe(false)
+    expect(toolsCall.calls.map((c) => c.name)).toEqual(['ssh.privileged-command'])
+  })
+
+  it('fails closed on malformed unicode escapes', () => {
+    expect(parseCodeModeCalls('ev\\u{110000}l("x")').unresolved).toBe(true)
+  })
+
   it('marks computed destructuring keys as unresolved', () => {
     const parsed = parseCodeModeCalls(
       `const { ["privileged-command"]: p } = tools.ssh; await p({ profile: "oracle", command: "id -u" });`,

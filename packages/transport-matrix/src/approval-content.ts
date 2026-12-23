@@ -8,6 +8,11 @@
 /** Conservative content budget leaving room for Matrix's event wrapper fields. */
 export const APPROVAL_EVENT_CONTENT_MAX_BYTES = 48_000
 
+const TRUNCATED_FIELD = '__truncated__'
+const PROTECTED_FIELDS = new Set(['approval_id', 'session_id', 'tool_call_id', 'm.relates_to'])
+/** Gated-call metadata is needed to name the call in the prompt; inputs/rawArgs carry the bulk. */
+const GATED_METADATA_FIELDS = new Set(['server', 'tool', 'name'])
+
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value)
 }
@@ -87,29 +92,35 @@ function collectPayloadSlots(root: Record<string, unknown>): StringSlot[] {
       }
     }
   }
-  if (root.tool_input !== undefined) {
-    visit(root.tool_input, (next) => {
-      root.tool_input = next
-    })
-  }
-  if (Array.isArray(root.gated_calls)) {
-    root.gated_calls.forEach((entry) => {
-      if (!isPlainObject(entry)) return
-      if (entry.input !== undefined) {
-        visit(entry.input, (next) => {
-          entry.input = next
-        })
+  for (const [field, item] of Object.entries(root)) {
+    if (PROTECTED_FIELDS.has(field) || field === 'gated_calls_total' || field === 'gated_calls_omitted') {
+      continue
+    }
+    if (field === 'gated_calls' && Array.isArray(item)) {
+      for (const entry of item) {
+        if (!isPlainObject(entry)) continue
+        for (const [entryField, entryValue] of Object.entries(entry)) {
+          if (GATED_METADATA_FIELDS.has(entryField)) continue
+          visit(entryValue, (next) => {
+            entry[entryField] = next
+          })
+        }
       }
-      if (entry.rawArgs !== undefined) {
-        visit(entry.rawArgs, (next) => {
-          entry.rawArgs = next
-        })
+      continue
+    }
+    if (field === 'options' && Array.isArray(item)) {
+      for (const option of item) {
+        if (!isPlainObject(option)) continue
+        if (option.name !== undefined) {
+          visit(option.name, (next) => {
+            option.name = next
+          })
+        }
       }
-    })
-  }
-  if (typeof root.tool_title === 'string') {
-    visit(root.tool_title, (next) => {
-      root.tool_title = next
+      continue
+    }
+    visit(item, (next) => {
+      root[field] = next
     })
   }
   return slots
@@ -118,8 +129,6 @@ function collectPayloadSlots(root: Record<string, unknown>): StringSlot[] {
 function shrinkPayloadSlots(slots: StringSlot[], overflow: number): boolean {
   const totalBytes = slots.reduce((sum, slot) => sum + slot.bytes, 0)
   if (totalBytes === 0) return false
-  // Aim slightly below the budget so marker growth from the next pass is
-  // covered; all resulting strings are <= their target bytes.
   const targetTotal = Math.max(0, totalBytes - overflow - 128)
   let changed = false
   for (const slot of slots) {
@@ -136,8 +145,6 @@ function shrinkPayloadSlots(slots: StringSlot[], overflow: number): boolean {
     }
   }
   if (changed) return true
-  // Tiny overflow where proportional math rounded every string unchanged:
-  // shave one byte from the largest slot.
   const largest = slots
     .filter((slot) => slot.bytes > 3)
     .sort((a, b) => b.bytes - a.bytes)[0]
@@ -148,29 +155,55 @@ function shrinkPayloadSlots(slots: StringSlot[], overflow: number): boolean {
   return true
 }
 
+function noteGatedTrim(copy: Record<string, unknown>): void {
+  const calls = Array.isArray(copy.gated_calls) ? copy.gated_calls : []
+  const total =
+    typeof copy.gated_calls_total === 'number' ? copy.gated_calls_total : calls.length
+  if (!Number.isFinite(total) || total < calls.length) return
+  if (total > calls.length) {
+    copy.gated_calls_total = Math.floor(total)
+    copy.gated_calls_omitted = Math.floor(total - calls.length)
+  }
+}
+
 function trimStructure(copy: Record<string, unknown>): boolean {
   if (Array.isArray(copy.gated_calls) && copy.gated_calls.length > 1) {
+    if (typeof copy.gated_calls_total !== 'number') {
+      copy.gated_calls_total = copy.gated_calls.length
+    }
     const remove = Math.max(1, Math.ceil(copy.gated_calls.length / 2))
     copy.gated_calls.splice(copy.gated_calls.length - remove, remove)
+    noteGatedTrim(copy)
+    return true
+  }
+  if (Array.isArray(copy.gated_calls) && copy.gated_calls.length > 0) {
+    if (typeof copy.gated_calls_total !== 'number') {
+      copy.gated_calls_total = copy.gated_calls.length
+    }
+    copy.gated_calls = []
+    noteGatedTrim(copy)
     return true
   }
   if (isPlainObject(copy.tool_input)) {
-    const fields = Object.keys(copy.tool_input)
+    const input = copy.tool_input
+    const fields = Object.keys(input).filter((field) => field !== TRUNCATED_FIELD)
     if (fields.length > 0) {
       const remove = Math.max(1, Math.ceil(fields.length / 2))
-      for (const field of fields.slice(fields.length - remove)) {
-        delete copy.tool_input[field]
-      }
+      for (const field of fields.slice(fields.length - remove)) delete input[field]
+      input[TRUNCATED_FIELD] = '…'
       return true
     }
     copy.tool_input = '…'
     return true
   }
   if (Array.isArray(copy.tool_input)) {
-    if (copy.tool_input.length > 0) {
-      copy.tool_input.splice(
-        copy.tool_input.length - Math.max(1, Math.ceil(copy.tool_input.length / 2)),
-      )
+    const input = copy.tool_input
+    const hasMarker = input[input.length - 1] === '…'
+    const bodyLength = hasMarker ? input.length - 1 : input.length
+    if (bodyLength > 0) {
+      const remove = Math.max(1, Math.ceil(bodyLength / 2))
+      input.splice(Math.max(0, bodyLength - remove), remove)
+      if (input[input.length - 1] !== '…') input.push('…')
       return true
     }
     copy.tool_input = '…'
@@ -180,12 +213,14 @@ function trimStructure(copy: Record<string, unknown>): boolean {
     copy.tool_input = '…'
     return true
   }
-  if (Array.isArray(copy.gated_calls) && copy.gated_calls.length > 0) {
-    copy.gated_calls = []
+  if (Array.isArray(copy.options) && copy.options.length > 1) {
+    const remove = Math.max(1, Math.ceil(copy.options.length / 2))
+    copy.options.splice(copy.options.length - remove, remove)
     return true
   }
   if (copy.gated_calls !== undefined) {
     delete copy.gated_calls
+    noteGatedTrim(copy)
     return true
   }
   if (copy.tool_input !== undefined) {
@@ -198,9 +233,10 @@ function trimStructure(copy: Record<string, unknown>): boolean {
 /**
  * Bound the serialised approval event content. Drops the redundant `rawArgs`
  * on gated calls that already carry a parsed `input`, shrinks payload strings
- * proportionally, and if that is still not enough trims call entries / input
- * keys until the whole content fits the budget. Truncation is always explicit
- * (`…` or `[truncated: …]`).
+ * (including options and gated-call inputs) proportionally, and if that is
+ * still not enough trims call entries / input keys with explicit markers
+ * (`gated_calls_total` / `gated_calls_omitted`, `__truncated__`, `…`) until the
+ * whole content fits the budget.
  */
 export function boundApprovalContent(
   content: Record<string, unknown>,
