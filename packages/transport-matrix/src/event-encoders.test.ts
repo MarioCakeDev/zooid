@@ -814,6 +814,40 @@ describe('toActivityNoticeBody', () => {
     expect(body).toBe(`🔐 infra wants to run: ${message} — react 👍/👎`)
   })
 
+  it('keeps concrete command detail when a free-form permission message omits it', () => {
+    const body = toActivityNoticeBody(
+      'dev.zooid.approval_request',
+      {
+        tool_kind: 'execute',
+        tool_title: 'ssh_privileged-command',
+        tool_input: { profile: 'oracle', command: 'rm -rf /tmp/x' },
+        permission_message: 'Run remote command',
+      },
+      'infra',
+    )
+    expect(body).toContain(
+      '🔐 infra wants to run: ssh.privileged-command on oracle: rm -rf /tmp/x — react 👍/👎',
+    )
+    expect(body).toContain('Run remote command')
+    expect(body).toContain('```sh\nrm -rf /tmp/x\n```')
+  })
+
+  it('keeps concrete input detail when a free-form permission message omits it', () => {
+    const body = toActivityNoticeBody(
+      'dev.zooid.approval_request',
+      {
+        tool_title: 'github_search_code',
+        tool_input: { query: 'needle', page: 2 },
+        permission_message: 'Approve remote search',
+      },
+      'infra',
+    )
+    expect(body).toContain('🔐 infra wants to use: github_search_code — react 👍/👎')
+    expect(body).toContain('Approve remote search')
+    expect(body).toContain('"query": "needle"')
+    expect(body).toContain('"page": 2')
+  })
+
   it('renders the whole Code Mode script when no gated nested call was identified', () => {
     const script = `const long = "${'y'.repeat(3000)}";\nreturn tools.ghost.run({ x: 1 });`
     const body = toActivityNoticeBody(
