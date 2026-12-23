@@ -324,6 +324,16 @@ function hasLongFlag(flags: string[], names: string[]): boolean {
   return false
 }
 
+/**
+ * GNU getopt_long accepts any unambiguous abbreviation of a long option.
+ * Match any non-empty prefix after `--` (the `--` terminator itself excluded).
+ */
+function isLongOptionPrefix(arg: string, fullName: string): boolean {
+  if (!arg.startsWith('--')) return false
+  const name = arg.split('=', 1)[0]!
+  return name.length > 2 && fullName.startsWith(name)
+}
+
 function isFdTarget(value: string): boolean {
   if (value === '-') return true
   if (value.length === 0) return false
@@ -392,24 +402,42 @@ function destinationTargets(args: string[]): string[] {
         afterDashDash = true
         continue
       }
-      if (arg === '-t' || arg === '--target-directory') {
-        const next = args[i + 1]
-        if (next !== undefined) {
-          explicit = next
-          i++
+      if (isLongOptionPrefix(arg, '--target-directory')) {
+        const eq = arg.indexOf('=')
+        if (eq >= 0) {
+          explicit = arg.slice(eq + 1)
+        } else {
+          const next = args[i + 1]
+          if (next !== undefined) {
+            explicit = next
+            i++
+          }
         }
         continue
       }
-      if (arg.startsWith('--target-directory=')) {
-        explicit = arg.slice('--target-directory='.length)
-        continue
-      }
-      if (arg.startsWith('-t') && arg.length > 2) {
-        explicit = arg.slice(2)
-        continue
-      }
-      if (arg.startsWith('-') && arg !== '-') {
-        if (['-S', '--suffix', '-m', '--mode', '-o', '--owner', '-g', '--group'].includes(arg)) i++
+      if (arg.startsWith('-') && !arg.startsWith('--') && arg !== '-') {
+        // Parse short option clusters; -t takes a value which may be attached
+        // (-t/etc), clustered (-ft /etc), or in the next argument.
+        for (let j = 1; j < arg.length; j++) {
+          const ch = arg[j]!
+          if (ch === 't') {
+            const rest = arg.slice(j + 1)
+            if (rest.length > 0) {
+              explicit = rest
+            } else {
+              const next = args[i + 1]
+              if (next !== undefined) {
+                explicit = next
+                i++
+              }
+            }
+            break
+          }
+          if (ch === 'S' || ch === 'm' || ch === 'o' || ch === 'g') {
+            if (j + 1 >= arg.length) i++
+            break
+          }
+        }
         continue
       }
     }
@@ -417,6 +445,25 @@ function destinationTargets(args: string[]): string[] {
   }
   if (explicit !== undefined) return [explicit]
   return operands.length > 0 ? [operands[operands.length - 1]!] : []
+}
+
+function hasTargetDirectoryOption(args: string[]): boolean {
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!
+    if (arg === '--') return false
+    if (isLongOptionPrefix(arg, '--target-directory')) return true
+    if (arg.startsWith('-') && !arg.startsWith('--') && arg !== '-') {
+      for (let j = 1; j < arg.length; j++) {
+        const ch = arg[j]!
+        if (ch === 't') return true
+        if (ch === 'S' || ch === 'm' || ch === 'o' || ch === 'g') {
+          if (j + 1 >= arg.length) i++
+          break
+        }
+      }
+    }
+  }
+  return false
 }
 
 function nonOptionArgs(args: string[], optionsWithValue: Set<string> = new Set()): string[] {
@@ -520,13 +567,7 @@ function classifyMutation(
   }
   if (base === 'ln') {
     const operands = nonOptionArgs(args, new Set(['-t', '--target-directory', '-S', '--suffix', '-m', '--mode']))
-    const explicitDir = args.some(
-      (arg) =>
-        arg === '-t' ||
-        arg === '--target-directory' ||
-        arg.startsWith('--target-directory=') ||
-        (arg.startsWith('-t') && arg.length > 2),
-    )
+    const explicitDir = hasTargetDirectoryOption(args)
     const linkTargets = explicitDir ? operands : operands.slice(0, -1)
     for (const target of linkTargets) {
       if (isProtectedWritePath(target) || isRootPath(target) || isBlockDevicePath(target)) {
@@ -1355,7 +1396,7 @@ function classifyArgv(
 
   if (base === 'journalctl') {
     const mutating = ['--vacuum-size', '--vacuum-time', '--vacuum-files', '--rotate', '--flush', '--sync', '--relinquish-var', '--smart-relinquish-var', '--setup-keys', '--update-catalog']
-    if (args.some((arg) => arg.startsWith('--vacuum-') || mutating.includes(arg))) {
+    if (args.some((arg) => mutating.some((opt) => isLongOptionPrefix(arg, opt)))) {
       return result('L1', 'L1:journalctl-mutate', 'journalctl maintenance operation mutates the journal')
     }
     return result('L0', 'L0:journalctl', 'journalctl reads the journal')
@@ -1424,7 +1465,7 @@ function classifyArgv(
   if (base === 'sort') {
     for (let i = 0; i < args.length; i++) {
       const arg = args[i]!
-      if (arg.startsWith('--compress')) {
+      if (isLongOptionPrefix(arg, '--compress-program')) {
         return unknown(
           'unknown:sort-compress-program',
           'sort --compress-program executes an external program',
@@ -1432,12 +1473,13 @@ function classifyArgv(
       }
       let writes = false
       let target: string | undefined
-      if (arg === '-o' || arg === '--output') {
+      if (arg === '-o') {
         writes = true
         target = args[i + 1]
-      } else if (arg.startsWith('--output=')) {
+      } else if (isLongOptionPrefix(arg, '--output')) {
         writes = true
-        target = arg.slice('--output='.length)
+        const eq = arg.indexOf('=')
+        target = eq >= 0 ? arg.slice(eq + 1) : args[i + 1]
       } else if (arg.startsWith('-') && !arg.startsWith('--')) {
         const idx = arg.indexOf('o', 1)
         if (idx >= 0) {
@@ -1472,7 +1514,7 @@ function classifyArgv(
     let setting = false
     for (let i = 0; i < args.length; i++) {
       const arg = args[i]!
-      if (arg === '-s' || arg === '--set' || arg.startsWith('--set=')) {
+      if (arg === '-s' || isLongOptionPrefix(arg, '--set')) {
         setting = true
         break
       }
@@ -1492,7 +1534,7 @@ function classifyArgv(
 
   if (base === 'hostname') {
     const setting =
-      args.some((arg) => !arg.startsWith('-') || arg === '-F' || arg === '--file' || arg.startsWith('--file='))
+      args.some((arg) => !arg.startsWith('-') || arg === '-F' || isLongOptionPrefix(arg, '--file'))
     if (setting) return result('L1', 'L1:hostname-set', 'setting the hostname is a mutation')
     return result('L0', 'L0:hostname', 'hostname display is read-only')
   }
@@ -1548,10 +1590,9 @@ function classifyArgv(
     const hasExecOption = args.some((arg) => {
       if (arg === '--') return false
       if (arg.startsWith('--')) {
-        const name = arg.split('=', 1)[0]!
         // GNU long options may be abbreviated to any unambiguous prefix;
         // fail closed on any non-empty prefix of an exec-capable option.
-        return name.length > 2 && unsafeLongOptions.some((opt) => opt.startsWith(name))
+        return unsafeLongOptions.some((opt) => isLongOptionPrefix(arg, opt))
       }
       if (arg.startsWith('-') && arg.length > 1) {
         return arg.slice(1).includes('I') || arg.slice(1).includes('F')
@@ -1869,16 +1910,11 @@ function classifyGit(args: string[], ctx: ClassifyContext): InternalResult {
       `git ${sub} can execute repository-configured hooks or diff/textconv drivers`,
     )
   }
-  const readOnly = new Set(['rev-parse', 'describe', 'shortlog', 'cat-file'])
+  const readOnly = new Set(['rev-parse', 'shortlog', 'cat-file'])
   if (readOnly.has(sub)) {
-    const driverExec = rest.some(
-      (arg) =>
-        arg === '--ext-diff' ||
-        arg.startsWith('--ext-diff=') ||
-        arg === '--textconv' ||
-        arg.startsWith('--textconv=') ||
-        arg === '--filters' ||
-        arg.startsWith('--filters='),
+    const unsafeDriverOptions = ['--ext-diff', '--textconv', '--filters']
+    const driverExec = rest.some((arg) =>
+      unsafeDriverOptions.some((opt) => isLongOptionPrefix(arg, opt)),
     )
     if (driverExec) {
       return unknown(

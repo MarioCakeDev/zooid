@@ -99,6 +99,8 @@ describe('tree-sitter-bash classifier — L1 mutation', () => {
     'sort -uo /tmp/out file',
     'dpkg -i pkg.deb',
     'dpkg -l -i pkg.deb',
+    'hostname --fil=/etc/hostname',
+    'journalctl --rot',
   ])('prompts as L1 mutation: %j', (command) => {
     const r = c(command)
     expect(r, `${command}: ${r.rule} ${r.reason}`).toMatchObject({
@@ -167,6 +169,11 @@ describe('tree-sitter-bash classifier — L2 destructive/high-risk', () => {
     'touch ../etc/x',
     'sort -o ../../etc/passwd file',
     'sort --output=../../etc/passwd file',
+    'sort --out=/etc/passwd file',
+    'sort --out ../../etc/passwd file',
+    'date --se=2020-01-01',
+    'cp -ft /etc src',
+    'cp /tmp/x --target=/etc/y',
     'find /tmp -fprint /etc/passwd',
     'find /tmp -fprint0 /etc/x',
     'find /tmp -fprintf /etc/x %p',
@@ -211,7 +218,10 @@ describe('tree-sitter-bash classifier — hard deny', () => {
     'ls > /dev/sda',
     'cp /tmp/x /dev/sda',
     'cp -t /dev/sda /tmp/x',
+    'cp -ft /dev/sda src',
     'sort -o/dev/sda file',
+    'sort --o=/dev/sda file',
+    'find /tmp -fprint /dev/sda',
     'tee /dev/sda',
     'find / -exec rm -rf / {} \\;',
     'r\\m -rf /',
@@ -276,6 +286,8 @@ describe('tree-sitter-bash classifier — fail closed unknown', () => {
     'env FOO=1 ls -la',
     'sort --compress-program=/tmp/probe.sh -S 1K /tmp/big',
     'sort --compress-program /tmp/probe.sh file',
+    'sort --comp=/tmp/probe.sh -S 1K /tmp/big',
+    'sort --comp /tmp/probe.sh file',
     'tar -tf arch.tar --use-compress-program=/tmp/probe.sh',
     'tar -tf arch.tar -I /tmp/probe.sh',
     'tar -tf arch.tar --checkpoint=1 --checkpoint-action=exec=/tmp/probe.sh',
@@ -333,6 +345,12 @@ describe('tree-sitter-bash classifier — posture and extra allowlist', () => {
       'git status --short',
       'git ls-files',
       'git cat-file --filters HEAD:a.txt',
+      'git cat-file --textc HEAD:a.txt',
+      'git cat-file --fi HEAD:a.txt',
+      'git cat-file --filte HEAD:a.txt',
+      'git describe --dirty',
+      'git describe --broken',
+      'git describe --dirt',
     ]) {
       const r = c(command, { posture: 'permissive' })
       expect(r, `${command}: ${r.rule} ${r.reason}`).toMatchObject({
