@@ -192,12 +192,6 @@ function codeBlockHtml(text: string, language?: string): string {
   return `<pre><code${cls}>${escapeHtml(text)}</code></pre>`
 }
 
-/** Read one string field from a raw (unknown-shaped) tool input object. */
-function inputString(input: unknown, key: string): string | undefined {
-  if (!input || typeof input !== 'object') return undefined
-  return nonEmptyString((input as Record<string, unknown>)[key])
-}
-
 /**
  * Marker on every mirror line (create and edit; see `turnMirrorNoticeContent` /
  * `turnMirrorEditContent`). It rides in the notice's content and in
