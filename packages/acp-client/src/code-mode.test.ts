@@ -144,17 +144,30 @@ describe('parseCodeModeCalls', () => {
       `(new Function)("return 1")()`,
       `Function("return 1")()`,
       `const e = eval; e("x")`,
+      'ev\\u0061l("x")',
+      '\\u0065val("x")',
+      'new \\u0046unction("return 1")()',
     ]) {
       expect(parseCodeModeCalls(code).unresolved, code).toBe(true)
     }
   })
 
-  it('keeps scanning template interpolations after regex literals containing braces', () => {
+  it('keeps scanning a same-interpolation regex literal containing a brace', () => {
     const code =
-      'const out = `${/}/.test("x") ? "a" : "b"}${/[}]/.test("}")}${await tools.ssh["privileged-command"]({ profile: "oracle", command: "id -u" })}`;'
+      'const out = `${/}/.test("x") || await tools.ssh["privileged-command"]({ profile: "oracle", command: "id -u" })}`;'
     const parsed = parseCodeModeCalls(code)
+    expect(parsed.unresolved).toBe(false)
     expect(parsed.calls.map((c) => c.name)).toEqual(['ssh.privileged-command'])
     expect(parsed.calls[0]!.input).toEqual({ profile: 'oracle', command: 'id -u' })
+  })
+
+  it('fails closed on ambiguous statement-position regex after ) or }', () => {
+    for (const code of [
+      'const out = `${(() => { if (false) /}/.test("a"); })() || await tools.ssh["privileged-command"]({ profile: "oracle", command: "id -u" })}`;',
+      'const out = `${(() => { if (false) {} /}/.test("a"); })() || await tools.ssh["privileged-command"]({ profile: "oracle", command: "id -u" })}`;',
+    ]) {
+      expect(parseCodeModeCalls(code).unresolved, code).toBe(true)
+    }
   })
 
   it('marks computed destructuring keys as unresolved', () => {

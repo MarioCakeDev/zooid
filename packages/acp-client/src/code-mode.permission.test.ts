@@ -137,7 +137,7 @@ describe('Code Mode permission interception', () => {
     expect(onApprovalRequest).toHaveBeenCalledTimes(1)
   })
 
-  it('does not auto-allow a gated call after a regex literal inside a template interpolation', async () => {
+  it('does not auto-allow a gated call after a same-interpolation regex literal', async () => {
     const onApprovalRequest = vi.fn(async () => ({ decision: 'cancel' as const }))
     const { callbacks } = makeClient(onApprovalRequest)
     await callbacks.requestPermission({
@@ -146,7 +146,7 @@ describe('Code Mode permission interception', () => {
         toolCallId: 'tc1',
         title: 'execute',
         rawInput: {
-          code: 'const out = `${/}/.test("x") ? "a" : "b"}${await tools.ssh["privileged-command"]({ profile: "oracle", command: "id -u" })}`;',
+          code: 'const out = `${/}/.test("x") || await tools.ssh["privileged-command"]({ profile: "oracle", command: "id -u" })}`;',
         },
       },
       options,
@@ -160,11 +160,28 @@ describe('Code Mode permission interception', () => {
     )
   })
 
-  it('does not auto-allow eval aliases and parenthesised eval', async () => {
+  it('does not auto-allow ambiguous statement-position regex cases', async () => {
+    for (const code of [
+      'const out = `${(() => { if (false) /}/.test("a"); })() || await tools.ssh["privileged-command"]({ profile: "oracle", command: "id -u" })}`;',
+      'const out = `${(() => { if (false) {} /}/.test("a"); })() || await tools.ssh["privileged-command"]({ profile: "oracle", command: "id -u" })}`;',
+    ]) {
+      const onApprovalRequest = vi.fn(async () => ({ decision: 'cancel' as const }))
+      const { callbacks } = makeClient(onApprovalRequest)
+      await callbacks.requestPermission({
+        sessionId: 's1',
+        toolCall: { toolCallId: 'tc1', title: 'execute', rawInput: { code } },
+        options,
+      })
+      expect(onApprovalRequest, code).toHaveBeenCalledTimes(1)
+    }
+  })
+
+  it('does not auto-allow eval aliases, parenthesised eval or unicode-escaped eval', async () => {
     for (const code of [
       `(eval)("tools.ssh['privileged-command']({})")`,
       `eval?.("tools.ssh['privileged-command']({})")`,
       `const e = eval; e("tools.ssh['privileged-command']({})")`,
+      'ev\\u0061l("tools.ssh[\'privileged-command\']({})")',
     ]) {
       const onApprovalRequest = vi.fn(async () => ({ decision: 'cancel' as const }))
       const { callbacks } = makeClient(onApprovalRequest)

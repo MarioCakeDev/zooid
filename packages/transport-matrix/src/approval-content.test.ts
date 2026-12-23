@@ -46,6 +46,39 @@ describe('boundApprovalContent', () => {
     for (const call of calls) expect(call).not.toHaveProperty('rawArgs')
   })
 
+  it('bounds many calls and many small tool_input strings', () => {
+    for (const [count, length] of [
+      [300, 200],
+      [500, 100],
+      [1000, 40],
+    ] as const) {
+      const bounded = boundApprovalContent({
+        approval_id: 'a1',
+        code_mode: true,
+        tool_title: 'execute',
+        tool_input: { code: 'await Promise.all(calls)' },
+        gated_calls: Array.from({ length: count }, (_, index) => ({
+          server: 'ssh',
+          tool: 'privileged-command',
+          name: 'ssh.privileged-command',
+          input: { profile: `host-${index}`, command: 'x'.repeat(length) },
+        })),
+      })
+      expect(jsonBytes(bounded), `${count}x${length}`).toBeLessThanOrEqual(
+        APPROVAL_EVENT_CONTENT_MAX_BYTES,
+      )
+    }
+
+    const smallValues: Record<string, string> = {}
+    for (let i = 0; i < 3000; i++) smallValues[`field_${String(i).padStart(4, '0')}`] = 'v'.repeat(40)
+    const bounded = boundApprovalContent({
+      approval_id: 'a1',
+      tool_title: 'write',
+      tool_input: smallValues,
+    })
+    expect(jsonBytes(bounded)).toBeLessThanOrEqual(APPROVAL_EVENT_CONTENT_MAX_BYTES)
+  })
+
   it('leaves a normal approval content untouched', () => {
     const content = {
       approval_id: 'a1',

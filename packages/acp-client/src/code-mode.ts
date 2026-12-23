@@ -106,6 +106,8 @@ interface Token {
   dynamic?: boolean
   /** Source of each `${…}` interpolation expression (scanned recursively). */
   expressions?: string[]
+  /** A `/` inside an interpolation could be regex or division — fail closed. */
+  ambiguous?: boolean
 }
 
 export interface ParsedCodeModeCalls {
@@ -122,7 +124,7 @@ export function parseCodeModeCalls(code: string): ParsedCodeModeCalls {
   const consumedInAliases = aliasInfo.consumed
   const calls: ApprovalToolCall[] = []
   const seenAt = new Set<number>()
-  let unresolved = aliasInfo.unresolved
+  let unresolved = aliasInfo.unresolved || tokens.some((tok) => tok.ambiguous === true)
   const consumed = new Set<number>(consumedInAliases)
 
   for (let i = 0; i < tokens.length; i++) {
@@ -251,6 +253,25 @@ function isIdentPart(ch: string): boolean {
   return /[A-Za-z0-9_$]/.test(ch)
 }
 
+function readUnicodeIdentifierEscape(
+  code: string,
+  index: number,
+): { char: string; end: number } | undefined {
+  let i = index + 2
+  if (code[i] === '{') {
+    const close = code.indexOf('}', i + 1)
+    if (close === -1) return undefined
+    const hex = code.slice(i + 1, close)
+    if (!/^[0-9a-fA-F]{1,6}$/.test(hex)) return undefined
+    const codepoint = parseInt(hex, 16)
+    if (codepoint > 0x10ffff) return undefined
+    return { char: String.fromCodePoint(codepoint), end: close + 1 }
+  }
+  const hex = code.slice(i, i + 4)
+  if (!/^[0-9a-fA-F]{4}$/.test(hex)) return undefined
+  return { char: String.fromCharCode(parseInt(hex, 16)), end: i + 4 }
+}
+
 function tokenize(code: string): Token[] {
   const tokens: Token[] = []
   let i = 0
@@ -320,7 +341,8 @@ function tokenize(code: string): Token[] {
     if (ch === '`') {
       const start = i
       const expressions: string[] = []
-      i = skipTemplateLiteral(code, i, expressions)
+      const flags = { unresolved: false }
+      i = skipTemplateLiteral(code, i, expressions, flags)
       const raw = code.slice(start, i)
       const content = raw.slice(1, raw.endsWith('`') && raw.length >= 2 ? -1 : undefined)
       const dynamic = expressions.length > 0
@@ -332,6 +354,7 @@ function tokenize(code: string): Token[] {
         end: i,
         ...(dynamic ? { dynamic: true } : {}),
         ...(expressions.length > 0 ? { expressions } : {}),
+        ...(flags.unresolved ? { ambiguous: true } : {}),
       })
       continue
     }
@@ -358,12 +381,41 @@ function tokenize(code: string): Token[] {
       tokens.push({ kind: 'regex', value: raw, raw, start, end: i })
       continue
     }
-    if (isIdentStart(ch)) {
+    if (isIdentStart(ch) || (ch === '\\' && code[i + 1] === 'u')) {
       const start = i
-      i++
-      while (i < code.length && isIdentPart(code[i]!)) i++
-      const value = code.slice(start, i)
-      tokens.push({ kind: 'ident', value, raw: value, start, end: i })
+      let value = ''
+      if (isIdentStart(ch)) {
+        value += ch
+        i++
+      } else {
+        const escaped = readUnicodeIdentifierEscape(code, i)
+        if (!escaped) {
+          tokens.push({ kind: 'punct', value: ch, raw: ch, start, end: i + 1 })
+          i++
+          continue
+        }
+        value += escaped.char
+        i = escaped.end
+      }
+      while (i < code.length) {
+        const c = code[i]!
+        if (isIdentPart(c)) {
+          value += c
+          i++
+          continue
+        }
+        if (c === '\\' && code[i + 1] === 'u') {
+          const decoded = readUnicodeIdentifierEscape(code, i)
+          if (decoded) {
+            value += decoded.char
+            i = decoded.end
+            continue
+          }
+        }
+        break
+      }
+      const raw = code.slice(start, i)
+      tokens.push({ kind: 'ident', value, raw, start, end: i })
       continue
     }
     if (/[0-9]/.test(ch)) {
@@ -380,7 +432,12 @@ function tokenize(code: string): Token[] {
   return tokens
 }
 
-function skipTemplateLiteral(code: string, start: number, expressions?: string[]): number {
+function skipTemplateLiteral(
+  code: string,
+  start: number,
+  expressions?: string[],
+  flags?: { unresolved: boolean },
+): number {
   let i = start + 1
   while (i < code.length) {
     const ch = code[i]!
@@ -391,7 +448,7 @@ function skipTemplateLiteral(code: string, start: number, expressions?: string[]
     if (ch === '`') return i + 1
     if (ch === '$' && code[i + 1] === '{') {
       const exprStart = i + 2
-      const exprEnd = skipTemplateExpression(code, exprStart)
+      const exprEnd = skipTemplateExpression(code, exprStart, flags)
       if (expressions) {
         const closed = code[exprEnd - 1] === '}'
         expressions.push(code.slice(exprStart, closed ? exprEnd - 1 : exprEnd))
@@ -404,7 +461,11 @@ function skipTemplateLiteral(code: string, start: number, expressions?: string[]
   return i
 }
 
-function skipTemplateExpression(code: string, start: number): number {
+function skipTemplateExpression(
+  code: string,
+  start: number,
+  flags?: { unresolved: boolean },
+): number {
   let depth = 1
   let i = start
   while (i < code.length && depth > 0) {
@@ -414,7 +475,7 @@ function skipTemplateExpression(code: string, start: number): number {
       continue
     }
     if (ch === '`') {
-      i = skipTemplateLiteral(code, i)
+      i = skipTemplateLiteral(code, i, undefined, flags)
       continue
     }
     if (ch === '/' && code[i + 1] === '/') {
@@ -428,9 +489,21 @@ function skipTemplateExpression(code: string, start: number): number {
       i += 2
       continue
     }
-    if (ch === '/' && canStartRegexAt(code, i)) {
-      i = skipRegexLiteral(code, i)
-      continue
+    if (ch === '/') {
+      const kind = classifySlash(code, i)
+      if (kind === 'regex') {
+        i = skipRegexLiteral(code, i)
+        continue
+      }
+      if (kind === 'ambiguous') {
+        // Fail closed: a `}` inside a regex here must never terminate the
+        // interpolation silently. Scan it as a regex best-effort and flag the
+        // whole script unresolved so it still prompts.
+        if (flags) flags.unresolved = true
+        const next = skipRegexLiteral(code, i)
+        i = next > i + 1 ? next : i + 1
+        continue
+      }
     }
     if (ch === '{') depth++
     else if (ch === '}') depth--
@@ -478,19 +551,28 @@ const REGEX_PRECEDING_KEYWORDS = new Set([
   'do',
 ])
 
-/** Standard-ish regex-vs-division heuristic for raw scanning inside `${…}`. */
-function canStartRegexAt(code: string, slashIndex: number): boolean {
+type SlashKind = 'regex' | 'division' | 'ambiguous'
+
+/**
+ * Standard-ish regex-vs-division heuristic for raw scanning inside `${…}`.
+ * When `)` / `]` / `}` precede the slash, the same source can be a division
+ * (after an expression) or a statement-position regex (after an `if (…)` or
+ * block), so classify as ambiguous and make the caller fail closed.
+ */
+function classifySlash(code: string, slashIndex: number): SlashKind {
   let i = slashIndex - 1
   while (i >= 0 && /\s/.test(code[i]!)) i--
-  if (i < 0) return true
+  if (i < 0) return 'regex'
   const ch = code[i]!
-  if (REGEX_PRECEDING_PUNCT.has(ch)) return true
+  if (REGEX_PRECEDING_PUNCT.has(ch)) return 'regex'
+  if (ch === ')' || ch === ']' || ch === '}') return 'ambiguous'
   if (/[A-Za-z0-9_$]/.test(ch)) {
     let j = i
     while (j >= 0 && /[A-Za-z0-9_$]/.test(code[j]!)) j--
-    return REGEX_PRECEDING_KEYWORDS.has(code.slice(j + 1, i + 1))
+    return REGEX_PRECEDING_KEYWORDS.has(code.slice(j + 1, i + 1)) ? 'regex' : 'division'
   }
-  return false
+  if (ch === '"' || ch === "'" || ch === '`') return 'division'
+  return 'ambiguous'
 }
 
 /** Skip a JavaScript regex literal, including braces/brackets inside it. */
