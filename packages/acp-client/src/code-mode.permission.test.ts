@@ -274,6 +274,27 @@ describe('Code Mode permission interception', () => {
     }
   })
 
+  it('does not auto-allow alias redeclaration, HTML/U+2028 comment or extends-regex bypasses', async () => {
+    for (const code of [
+      'const ssh = tools.ssh; await ssh["privileged-command"]({ profile: "oracle", command: "id -u" }); if (false) { const ssh = tools.github; }',
+      'const p = tools.ssh["privileged-command"]; await p({ profile: "oracle", command: "id -u" }); if (false) { const p = tools.github["search_code"]; }',
+      '// note\u2028await tools.ssh["privileged-command"]({ profile: "oracle", command: "id -u" });',
+      '<!-- `\nawait tools.ssh["privileged-command"]({ profile: "oracle", command: "id -u" });',
+      'if (false) { class X extends /`/ {} }\nawait tools.ssh["privileged-command"]({ profile: "oracle", command: "id -u" });',
+      'if (false) { class X extends /\'/ {} }\nawait tools.ssh["privileged-command"]({ profile: "oracle", command: "id -u" });',
+      'const out = `${(() => { if (false) { class X extends /`/ {} } return 0; })() || await tools.ssh["privileged-command"]({ profile: "oracle", command: "id -u" })}`;',
+    ]) {
+      const onApprovalRequest = vi.fn(async () => ({ decision: 'cancel' as const }))
+      const { callbacks } = makeClient(onApprovalRequest)
+      await callbacks.requestPermission({
+        sessionId: 's1',
+        toolCall: { toolCallId: 'tc1', title: 'execute', rawInput: { code } },
+        options,
+      })
+      expect(onApprovalRequest, code).toHaveBeenCalledTimes(1)
+    }
+  })
+
   it('does not auto-allow escaped or long-leading-zero tool/eval names', async () => {
     for (const code of [
       '\\u{00000000000000000000074}ools.ssh["privileged-command"]({ profile: "oracle", command: "id -u" })',

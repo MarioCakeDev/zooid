@@ -265,6 +265,16 @@ function isIdentPart(ch: string): boolean {
   return /[A-Za-z0-9_$]/.test(ch)
 }
 
+function isLineTerminator(ch: string): boolean {
+  return ch === '\n' || ch === '\r' || ch === '\u2028' || ch === '\u2029'
+}
+
+function isAtLineStart(code: string, index: number): boolean {
+  let i = index - 1
+  while (i >= 0 && /\s/.test(code[i]!) && !isLineTerminator(code[i]!)) i--
+  return i < 0 || isLineTerminator(code[i]!)
+}
+
 function decodeUnicodeCodepoint(hex: string): string | undefined {
   if (!/^[0-9a-fA-F]+$/.test(hex)) return undefined
   const codepoint = parseInt(hex, 16)
@@ -298,9 +308,24 @@ function tokenize(code: string): Token[] {
       i++
       continue
     }
+    if (ch === '<' && code[i + 1] === '!' && code[i + 2] === '-' && code[i + 3] === '-') {
+      i += 4
+      while (i < code.length && !isLineTerminator(code[i]!)) i++
+      continue
+    }
+    if (
+      ch === '-' &&
+      code[i + 1] === '-' &&
+      code[i + 2] === '>' &&
+      isAtLineStart(code, i)
+    ) {
+      i += 3
+      while (i < code.length && !isLineTerminator(code[i]!)) i++
+      continue
+    }
     if (ch === '/' && code[i + 1] === '/') {
       i += 2
-      while (i < code.length && code[i] !== '\n' && code[i] !== '\r') i++
+      while (i < code.length && !isLineTerminator(code[i]!)) i++
       continue
     }
     if (ch === '/' && code[i + 1] === '*') {
@@ -376,7 +401,7 @@ function tokenize(code: string): Token[] {
             i++
             while (i < code.length && /[a-z]/i.test(code[i]!)) i++
             break
-          } else if (c === '\n' || c === '\r') break
+          } else if (isLineTerminator(c)) break
           i++
         }
         const raw = code.slice(start, i)
@@ -518,19 +543,34 @@ function skipTemplateExpression(
   while (i < code.length && depth > 0) {
     const ch = code[i]!
     if (/\s/.test(ch)) {
-      if (ch === '\n' || ch === '\r') sawNewline = true
+      if (isLineTerminator(ch)) sawNewline = true
       i++
+      continue
+    }
+    if (ch === '<' && code[i + 1] === '!' && code[i + 2] === '-' && code[i + 3] === '-') {
+      i += 4
+      while (i < code.length && !isLineTerminator(code[i]!)) i++
+      continue
+    }
+    if (
+      ch === '-' &&
+      code[i + 1] === '-' &&
+      code[i + 2] === '>' &&
+      isAtLineStart(code, i)
+    ) {
+      i += 3
+      while (i < code.length && !isLineTerminator(code[i]!)) i++
       continue
     }
     if (ch === '/' && code[i + 1] === '/') {
       i += 2
-      while (i < code.length && code[i] !== '\n' && code[i] !== '\r') i++
+      while (i < code.length && !isLineTerminator(code[i]!)) i++
       continue
     }
     if (ch === '/' && code[i + 1] === '*') {
       i += 2
       while (i < code.length && !(code[i] === '*' && code[i + 1] === '/')) {
-        if (code[i] === '\n' || code[i] === '\r') sawNewline = true
+        if (isLineTerminator(code[i]!)) sawNewline = true
         i++
       }
       i += 2
@@ -693,6 +733,7 @@ const REGEX_PRECEDING_KEYWORDS = new Set([
   'break',
   'continue',
   'debugger',
+  'extends',
   'else',
   'do',
 ])
@@ -740,7 +781,7 @@ function skipRegexLiteral(code: string, start: number): number {
       i += 2
       continue
     }
-    if (ch === '\n' || ch === '\r') return start + 1
+    if (isLineTerminator(ch)) return start + 1
     if (ch === '[') inClass = true
     else if (ch === ']') inClass = false
     else if (ch === '/' && !inClass) {
@@ -916,7 +957,7 @@ function isAliasTerminator(tokens: Token[], nextIndex: number, code: string): bo
     return true
   }
   const prev = tokens[nextIndex - 1]
-  if (prev && /[\r\n]/.test(code.slice(prev.end, tok.start))) {
+  if (prev && /[\r\n\u2028\u2029]/.test(code.slice(prev.end, tok.start))) {
     // ASI is suppressed when the next token can continue the expression
     // (call/member/operator/template tag); leave those to the main scanner.
     return tok.kind !== 'punct' && tok.kind !== 'template'
@@ -932,6 +973,13 @@ function collectAliases(tokens: Token[], code: string): {
   const aliases = new Map<string, string[]>()
   const consumed = new Set<number>()
   let unresolved = false
+  const registerAlias = (name: string, parts: string[]): void => {
+    if (aliases.has(name)) {
+      unresolved = true
+      return
+    }
+    aliases.set(name, parts)
+  }
   for (let i = 0; i < tokens.length; i++) {
     const tok = tokens[i]!
     if (tok.kind !== 'ident' || !['const', 'let', 'var'].includes(tok.value)) continue
@@ -950,7 +998,7 @@ function collectAliases(tokens: Token[], code: string): {
       // alias; calls (`(`, `?.(`), optional access (`?.[`) and member
       // continuations (`?.call`) must stay visible to the main scanner.
       if (!isAliasTerminator(tokens, chain.nextIndex, code)) continue
-      aliases.set(target.value, chain.parts)
+      registerAlias(target.value, chain.parts)
       consumed.add(i + 1)
       for (let k = i + 2; k < chain.nextIndex; k++) consumed.add(k)
       continue
@@ -1021,7 +1069,7 @@ function collectAliases(tokens: Token[], code: string): {
         continue
       }
       for (const entry of entries) {
-        aliases.set(entry.alias, [...chain.parts, entry.field])
+        registerAlias(entry.alias, [...chain.parts, entry.field])
       }
       // Only consume the target and RHS once every entry recorded an alias.
       for (let j = i + 1; j <= closeIdx; j++) consumed.add(j)
