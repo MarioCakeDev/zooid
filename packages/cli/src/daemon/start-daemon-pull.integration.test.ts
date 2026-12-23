@@ -92,4 +92,54 @@ describe('startDaemon — matrix client (pull) mode', () => {
     await handle.stop()
     await handle.stop()
   })
+
+  it('preserves approvals through CLI flag merge and starts the approval gate API', async () => {
+    const yamlPath = join(dir, 'zooid-approvals.yaml')
+    writeFileSync(
+      yamlPath,
+      [
+        'runtime: local',
+        'workstation: laptop',
+        'transports:',
+        '  matrix:',
+        '    homeserver: https://zoon.eco',
+        '    mode: client',
+        '    as_token: test-as-token',
+        '    hs_token: test-hs-token',
+        'agents:',
+        '  docs:',
+        '    workdir: .',
+        '    acp: { preset: claude }',
+        '    matrix:',
+        '      transport: matrix',
+        "      rooms: ['#general']",
+        'approvals:',
+        '  owners: ["@owner:zoon.eco"]',
+        '  broker_url: http://ssh-broker.coolify.lan/mcp',
+        '  broker_name: ssh',
+        '  broker_agents: [docs]',
+      ].join('\n'),
+    )
+    const gateCredentialEnv = 'APPROVAL_GATE_SERVICE_' + 'TOKEN'
+    const prevGateCredential = process.env[gateCredentialEnv]
+    const prevPort = process.env.APPROVAL_GATE_PORT
+    process.env[gateCredentialEnv] = 'test-service-credential-0123456789'
+    process.env.APPROVAL_GATE_PORT = '0'
+    try {
+      const agentsDir = join(dir, 'data-approvals', 'agents')
+      const handle = await startDaemon({
+        configPath: yamlPath,
+        installSignalHandlers: false,
+        agentsDir,
+        fetch: pullFetchStub(),
+      })
+      expect(handle.approvalGatePort).toBeGreaterThan(0)
+      await handle.stop()
+    } finally {
+      if (prevGateCredential === undefined) delete process.env[gateCredentialEnv]
+      else process.env[gateCredentialEnv] = prevGateCredential
+      if (prevPort === undefined) delete process.env.APPROVAL_GATE_PORT
+      else process.env.APPROVAL_GATE_PORT = prevPort
+    }
+  })
 })

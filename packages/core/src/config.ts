@@ -1805,6 +1805,9 @@ export function mergeCliFlags(base: ZooidConfig, flags: CliFlags): ZooidConfig {
   // Preserve the workforce-level announce block across the CLI merge — the
   // daemon reads it to resolve the owner MXID and per-agent default.
   if (base.announce !== undefined) merged.announce = { ...base.announce }
+  // Preserve approvals across the CLI merge — the daemon reads it to build the
+  // approval gate, broker URL and broker_agents allowlist.
+  if (base.approvals !== undefined) merged.approvals = { ...base.approvals }
   const anyContainer = Object.values(base.agents).some((a) =>
     isContainerRuntime(resolveAgentRuntime(a, { runtime })),
   )

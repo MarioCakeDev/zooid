@@ -122,6 +122,8 @@ approvals:
     ['bad broker name', 'approvals:\n  broker_name: "ssh broker"', /broker_name/],
     ['scalar broker_agents', 'approvals:\n  broker_agents: dev', /broker_agents: must be an array/],
     ['bad broker_agents entry', 'approvals:\n  broker_agents: [""]', /broker_agents\[0\]: must be a non-empty agent name/],
+    ['non-string broker_agents entry', 'approvals:\n  broker_agents: [123]', /broker_agents\[0\]: must be a non-empty agent name/],
+    ['null broker_agents entry', 'approvals:\n  broker_agents: [null]', /broker_agents\[0\]: must be a non-empty agent name/],
     ['duplicate broker_agents', 'approvals:\n  broker_agents: [dev, dev]', /broker_agents\[1\]: duplicate agent "dev"/],
     ['unknown broker_agents', 'approvals:\n  broker_agents: [ghost]', /broker_agents\[0\]: unknown agent "ghost"/],
     ['unknown field', 'approvals:\n  owner: [x]', /approvals\.owner: unknown field/],
