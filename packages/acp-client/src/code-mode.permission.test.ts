@@ -75,9 +75,85 @@ describe('Code Mode permission interception', () => {
         tool: 'privileged-command',
         name: 'ssh.privileged-command',
         input: { profile: 'oracle', command: 'id -u' },
-        rawArgs: '{ profile: "oracle", command: "id -u" }',
       },
     ])
+  })
+
+  it('does not auto-allow a gated call hidden in a template interpolation', async () => {
+    const onApprovalRequest = vi.fn(async () => ({ decision: 'cancel' as const }))
+    const { callbacks } = makeClient(onApprovalRequest)
+    await callbacks.requestPermission({
+      sessionId: 's1',
+      toolCall: {
+        toolCallId: 'tc1',
+        title: 'execute',
+        rawInput: {
+          code: 'const out = `${await tools.ssh["privileged-command"]({ profile: "oracle", command: "id -u" })}`;',
+        },
+      },
+      options,
+    })
+    expect(onApprovalRequest).toHaveBeenCalledTimes(1)
+    expect(onApprovalRequest).toHaveBeenCalledWith(
+      expect.objectContaining({
+        codeMode: true,
+        gatedCalls: [expect.objectContaining({ name: 'ssh.privileged-command' })],
+      }),
+    )
+  })
+
+  it('does not auto-allow a computed destructuring bypass', async () => {
+    const onApprovalRequest = vi.fn(async () => ({ decision: 'cancel' as const }))
+    const { callbacks } = makeClient(onApprovalRequest)
+    await callbacks.requestPermission({
+      sessionId: 's1',
+      toolCall: {
+        toolCallId: 'tc1',
+        title: 'execute',
+        rawInput: {
+          code: `const { ["privileged-command"]: p } = tools.ssh; await p({ profile: "oracle", command: "id -u" });`,
+        },
+      },
+      options,
+    })
+    expect(onApprovalRequest).toHaveBeenCalledTimes(1)
+    expect(onApprovalRequest).toHaveBeenCalledWith(
+      expect.objectContaining({ codeMode: true }),
+    )
+  })
+
+  it('does not auto-allow an eval call', async () => {
+    const onApprovalRequest = vi.fn(async () => ({ decision: 'cancel' as const }))
+    const { callbacks } = makeClient(onApprovalRequest)
+    await callbacks.requestPermission({
+      sessionId: 's1',
+      toolCall: {
+        toolCallId: 'tc1',
+        title: 'execute',
+        rawInput: { code: `eval("tools.ssh['privileged-command']({ profile: 'oracle', command: 'id -u' })")` },
+      },
+      options,
+    })
+    expect(onApprovalRequest).toHaveBeenCalledTimes(1)
+  })
+
+  it('does not auto-allow a title-less tool just because its input has code', async () => {
+    let seen: ApprovalRequest | undefined
+    const onApprovalRequest = vi.fn(async (req: ApprovalRequest) => {
+      seen = req
+      return { decision: 'cancel' as const }
+    })
+    const { callbacks } = makeClient(onApprovalRequest)
+    await callbacks.requestPermission({
+      sessionId: 's1',
+      toolCall: {
+        toolCallId: 'tc1',
+        rawInput: { code: `tools.ssh["privileged-command"]({ profile: "oracle", command: "id -u" })` },
+      },
+      options,
+    })
+    expect(onApprovalRequest).toHaveBeenCalledTimes(1)
+    expect(seen?.codeMode).toBeUndefined()
   })
 
   it('does not auto-allow a script with a dynamic tool reference', async () => {

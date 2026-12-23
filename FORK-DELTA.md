@@ -91,8 +91,9 @@ Modules:
   prompt renders the concrete action and full payload: ssh profile + full
   command, write/edit path + diff/content preview, read/grep path/pattern,
   generic tool input, and for Code Mode the gated nested call(s) plus the full
-  script in a fenced block (no 160/1800-char glance clamp; only a Matrix
-  event-size safety cap with an explicit truncation marker).
+  script in a fenced block (no 160/1800-char glance clamp; only an explicit
+  `[truncated: …]` payload/body cap, plus 48 KB event-content bound so the
+  custom approve event fits Matrix's 64 KiB limit).
 - `packages/core/src/approval-correlator.ts` — forwards `codeMode` / `gatedCalls`
   to Matrix; `packages/core/src/config.ts` parses `code_mode_gated_tools`.
 - `packages/core/src/approval-correlator.ts` — `resolveById` / `get` and a

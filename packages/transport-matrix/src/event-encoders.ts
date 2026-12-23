@@ -540,7 +540,7 @@ function isCodeModeApproval(content: Record<string, unknown>, code: string | und
   if (content.code_mode === true) return true
   if (!code) return false
   const title = nonEmptyString(content.tool_title)
-  return title ? toolHead(title) === 'execute' || toolHead(title) === 'code' : true
+  return title ? toolHead(title) === 'execute' || toolHead(title) === 'code' : false
 }
 
 export function toActivityNoticeBody(

@@ -55,7 +55,7 @@ export function normalizeToolName(name: string): string {
 }
 
 function isCodeModeTitle(title: string | undefined): boolean {
-  if (!title) return true
+  if (!title) return false
   const head = title.trim().toLowerCase().split(/[\s_./:-]+/)[0]
   return head === 'execute' || head === 'code'
 }
@@ -104,6 +104,8 @@ interface Token {
   end: number
   /** Template literal whose `${…}` was left unevaluated. */
   dynamic?: boolean
+  /** Source of each `${…}` interpolation expression (scanned recursively). */
+  expressions?: string[]
 }
 
 export interface ParsedCodeModeCalls {
@@ -115,10 +117,12 @@ export interface ParsedCodeModeCalls {
 export function parseCodeModeCalls(code: string): ParsedCodeModeCalls {
   const lexed = tokenize(code)
   const tokens = lexed
-  const { aliases, consumed: consumedInAliases } = collectAliases(tokens)
+  const aliasInfo = collectAliases(tokens)
+  const aliases = aliasInfo.aliases
+  const consumedInAliases = aliasInfo.consumed
   const calls: ApprovalToolCall[] = []
   const seenAt = new Set<number>()
-  let unresolved = false
+  let unresolved = aliasInfo.unresolved
   const consumed = new Set<number>(consumedInAliases)
 
   for (let i = 0; i < tokens.length; i++) {
@@ -133,7 +137,7 @@ export function parseCodeModeCalls(code: string): ParsedCodeModeCalls {
     const next = tokens[i + 1]
     if (next && next.kind === 'punct' && next.value === ':') continue
 
-    if (isTokensConsumed(tokens, i, consumedInAliases)) continue
+    if (consumedInAliases.has(i)) continue
 
     const baseParts = isTools ? [] : aliasBase!
     const chain = readAccessChain(tokens, i, baseParts)
@@ -193,9 +197,36 @@ export function parseCodeModeCalls(code: string): ParsedCodeModeCalls {
     const name = `${server}.${tool}`
     const call: ApprovalToolCall = { server: server!, tool, name }
     if (parsedArgs.input !== undefined) call.input = parsedArgs.input
-    if (parsedArgs.rawArgs) call.rawArgs = parsedArgs.rawArgs
+    else if (parsedArgs.rawArgs) call.rawArgs = parsedArgs.rawArgs
     calls.push(call)
     i = callAt - 1
+  }
+
+  // Scan `${…}` interpolation expressions recursively: they execute before the
+  // template string is assembled, so a gated tool call can hide inside one.
+  for (const tok of tokens) {
+    if (tok.kind !== 'template' || !tok.expressions?.length) continue
+    for (const expression of tok.expressions) {
+      const nested = parseCodeModeCalls(expression)
+      calls.push(...nested.calls)
+      if (nested.unresolved) unresolved = true
+    }
+  }
+
+  // Dynamic code evaluation is never statically analysable.
+  for (let i = 0; i < tokens.length; i++) {
+    const tok = tokens[i]!
+    if (tok.kind !== 'ident') continue
+    if (tok.value !== 'eval' && tok.value !== 'Function') continue
+    const next = tokens[i + 1]
+    const prev = tokens[i - 1]
+    if (
+      (next?.kind === 'punct' && (next.value === '(' || next.value === '.')) ||
+      (prev?.kind === 'ident' && prev.value === 'new')
+    ) {
+      unresolved = true
+      break
+    }
   }
 
   // Any `tools` reference that was neither part of a parsed chain nor an alias
@@ -294,10 +325,11 @@ function tokenize(code: string): Token[] {
     }
     if (ch === '`') {
       const start = i
-      i = skipTemplateLiteral(code, i)
+      const expressions: string[] = []
+      i = skipTemplateLiteral(code, i, expressions)
       const raw = code.slice(start, i)
       const content = raw.slice(1, raw.endsWith('`') && raw.length >= 2 ? -1 : undefined)
-      const dynamic = hasTemplateInterpolation(content)
+      const dynamic = expressions.length > 0
       tokens.push({
         kind: 'template',
         value: dynamic ? content : unescapeJsString(content),
@@ -305,6 +337,7 @@ function tokenize(code: string): Token[] {
         start,
         end: i,
         ...(dynamic ? { dynamic: true } : {}),
+        ...(expressions.length > 0 ? { expressions } : {}),
       })
       continue
     }
@@ -353,7 +386,7 @@ function tokenize(code: string): Token[] {
   return tokens
 }
 
-function skipTemplateLiteral(code: string, start: number): number {
+function skipTemplateLiteral(code: string, start: number, expressions?: string[]): number {
   let i = start + 1
   while (i < code.length) {
     const ch = code[i]!
@@ -363,7 +396,13 @@ function skipTemplateLiteral(code: string, start: number): number {
     }
     if (ch === '`') return i + 1
     if (ch === '$' && code[i + 1] === '{') {
-      i = skipTemplateExpression(code, i + 2)
+      const exprStart = i + 2
+      const exprEnd = skipTemplateExpression(code, exprStart)
+      if (expressions) {
+        const closed = code[exprEnd - 1] === '}'
+        expressions.push(code.slice(exprStart, closed ? exprEnd - 1 : exprEnd))
+      }
+      i = exprEnd
       continue
     }
     i++
@@ -413,10 +452,6 @@ function skipQuoted(code: string, start: number, quote: string): number {
     i++
   }
   return i
-}
-
-function hasTemplateInterpolation(content: string): boolean {
-  return /\$\{/.test(content)
 }
 
 function unescapeJsString(input: string): string {
@@ -497,12 +532,6 @@ interface AccessChain {
   dynamicProperty: boolean
 }
 
-function isTokensConsumed(tokens: Token[], index: number, consumed: Set<number>): boolean {
-  // A token inside an alias declaration chain is consumed by the pre-pass, but
-  // an alias *target* (`const ssh = tools.ssh` → `ssh` on the LHS) is not.
-  return consumed.has(index) && tokens[index]?.value !== 'tools'
-}
-
 function readAccessChain(
   tokens: Token[],
   startIndex: number,
@@ -542,9 +571,14 @@ function readAccessChain(
   return { parts, nextIndex: j, dynamicProperty }
 }
 
-function collectAliases(tokens: Token[]): { aliases: Map<string, string[]>; consumed: Set<number> } {
+function collectAliases(tokens: Token[]): {
+  aliases: Map<string, string[]>
+  consumed: Set<number>
+  unresolved: boolean
+} {
   const aliases = new Map<string, string[]>()
   const consumed = new Set<number>()
+  let unresolved = false
   for (let i = 0; i < tokens.length; i++) {
     const tok = tokens[i]!
     if (tok.kind !== 'ident' || !['const', 'let', 'var'].includes(tok.value)) continue
@@ -581,48 +615,70 @@ function collectAliases(tokens: Token[]): { aliases: Map<string, string[]>; cons
         rhsStart,
         tokens[rhsStart]!.value === 'tools' ? [] : aliases.get(tokens[rhsStart]!.value)!,
       )
-      if (chain.dynamicProperty) continue
+      if (chain.dynamicProperty) {
+        unresolved = true
+        continue
+      }
       if (tokens[chain.nextIndex]?.kind === 'punct' && tokens[chain.nextIndex]!.value === '(') {
         continue
       }
-      // Parse `{ ssh }`, `{ ssh: node }`, `{ "ssh": node }` comma-separated.
+      // Parse `{ ssh }`, `{ ssh: node }`, `{ "ssh": node }` strictly. Anything
+      // else (computed `[...]` keys, nested destructuring, defaults, rest)
+      // cannot be statically resolved and must never be silently consumed.
+      const entries: Array<{ field: string; alias: string }> = []
+      let valid = true
       let k = i + 2
       while (k < closeIdx) {
         const keyTok = tokens[k]!
         let field: string | undefined
         if (keyTok.kind === 'ident') field = keyTok.value
         else if (keyTok.kind === 'string') field = keyTok.value
-        if (!field) {
-          k++
-          continue
+        if (field === undefined) {
+          valid = false
+          break
         }
+        k++
         let aliasName = field
-        let p = k + 1
-        if (tokens[p]?.kind === 'punct' && tokens[p]!.value === ':') {
-          const aliasTok = tokens[p + 1]
-          if (aliasTok?.kind === 'ident') {
-            aliasName = aliasTok.value
-            p += 2
-          } else {
-            // Nested destructuring / default — not a plain alias.
-            while (p < closeIdx && !(tokens[p]?.kind === 'punct' && tokens[p]!.value === ',')) p++
-            k = p + 1
-            continue
+        if (tokens[k]?.kind === 'punct' && tokens[k]!.value === ':') {
+          k++
+          const aliasTok = tokens[k]
+          if (aliasTok?.kind !== 'ident') {
+            valid = false
+            break
           }
+          aliasName = aliasTok.value
+          k++
+        } else if (keyTok.kind !== 'ident') {
+          // A string key cannot be a shorthand binding without a new name.
+          valid = false
+          break
         }
-        if (/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(aliasName)) {
-          aliases.set(aliasName, [...chain.parts, field])
+        if (!/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(aliasName)) {
+          valid = false
+          break
         }
-        while (p < closeIdx && !(tokens[p]?.kind === 'punct' && tokens[p]!.value === ',')) p++
-        k = p + 1
+        entries.push({ field, alias: aliasName })
+        if (k < closeIdx) {
+          if (tokens[k]?.kind !== 'punct' || tokens[k]!.value !== ',') {
+            valid = false
+            break
+          }
+          k++
+        }
       }
-      // Mark the destructuring target tokens so the main scan does not treat
-      // `{ ssh }` on the left-hand side as a use of the alias.
-      for (let k = i + 1; k <= closeIdx; k++) consumed.add(k)
-      for (let k = closeIdx + 1; k < chain.nextIndex; k++) consumed.add(k)
+      if (!valid || entries.length === 0) {
+        unresolved = true
+        continue
+      }
+      for (const entry of entries) {
+        aliases.set(entry.alias, [...chain.parts, entry.field])
+      }
+      // Only consume the target and RHS once every entry recorded an alias.
+      for (let j = i + 1; j <= closeIdx; j++) consumed.add(j)
+      for (let j = closeIdx + 1; j < chain.nextIndex; j++) consumed.add(j)
     }
   }
-  return { aliases, consumed }
+  return { aliases, consumed, unresolved }
 }
 
 function startsToolsChain(

@@ -622,6 +622,16 @@ describe('toActivityNoticeBody', () => {
     expect(body).not.toContain('[truncated')
   })
 
+  it('does not treat a title-less tool with a code input as Code Mode', () => {
+    const body = toActivityNoticeBody(
+      'dev.zooid.approval_request',
+      { tool_kind: 'other', tool_input: { code: 'print(1)' } },
+      'dev',
+    )
+    expect(body).toContain('🔐 dev wants to use: other — react 👍/👎')
+    expect(body).not.toContain('Code Mode script:')
+  })
+
   it('lists each gated call when several are invoked in one script', () => {
     const script = [
       'await tools.ssh["privileged-command"]({ profile: "oracle", command: "id -u" });',

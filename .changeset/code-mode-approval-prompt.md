@@ -24,9 +24,12 @@ complaint as the 11-30 C1/C2 corrections).
   action and shows its full payload: ssh-mcp profile + full shell command;
   write/edit path + unified diff or content preview; read/grep path/pattern;
   generic tool input; and for Code Mode the gated nested call(s) plus the full
-  script in a fenced code block. The old 160/1800-character glance caps are gone;
-  only a ~50 KB body cap with an explicit marker remains for Matrix's event
-  size limit.
+  script in a fenced code block. The old 160/1800-character glance caps are gone:
+  commands/code fit up to a 40 KB payload and 50 KB mirror-body cap, generic JSON
+  input is capped at 4 KB and content previews at 2 KB, all with explicit
+  `[truncated: …]` markers; the custom approve event content is bounded to 48 KB
+  (raw `rawArgs` is dropped when parsed `input` is present) so `sendCustomEvent`
+  cannot fail past Matrix's 64 KiB event limit before the prompt and seeds post.
 - **Policy / plumbing** — default gated tools are ssh-mcp's
   `privileged-command` and `destructive-command`; per-agent
   `code_mode_gated_tools` overrides the list. `codeMode` / `gatedCalls` pass

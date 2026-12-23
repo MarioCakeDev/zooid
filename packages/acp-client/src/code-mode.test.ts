@@ -23,14 +23,12 @@ describe('parseCodeModeCalls', () => {
         tool: 'privileged-command',
         name: 'ssh.privileged-command',
         input: { profile: 'oracle', command: 'id -u' },
-        rawArgs: '{ profile: "oracle", command: "id -u" }',
       },
       {
         server: 'ssh',
         tool: 'run-command',
         name: 'ssh.run-command',
         input: { profile: 'coolify', command: 'docker ps' },
-        rawArgs: '{ profile: "coolify", command: "docker ps" }',
       },
     ])
   })
@@ -128,6 +126,47 @@ describe('parseCodeModeCalls', () => {
     )
     expect(parsed.unresolved).toBe(true)
   })
+
+  it('extracts gated calls inside template interpolations', () => {
+    const code =
+      'const out = `${await tools.ssh["privileged-command"]({ profile: "oracle", command: "id -u" })}`;'
+    const parsed = parseCodeModeCalls(code)
+    expect(parsed.calls.map((c) => c.name)).toEqual(['ssh.privileged-command'])
+    expect(parsed.calls[0]!.input).toEqual({ profile: 'oracle', command: 'id -u' })
+  })
+
+  it('marks eval and Function construction as unresolved', () => {
+    expect(parseCodeModeCalls(`eval("tools.ssh['privileged-command']({})")`).unresolved).toBe(true)
+    expect(parseCodeModeCalls(`new Function("return 1")()`).unresolved).toBe(true)
+    expect(parseCodeModeCalls(`Function("return 1")()`).unresolved).toBe(true)
+  })
+
+  it('marks computed destructuring keys as unresolved', () => {
+    const parsed = parseCodeModeCalls(
+      `const { ["privileged-command"]: p } = tools.ssh; await p({ profile: "oracle", command: "id -u" });`,
+    )
+    expect(parsed.unresolved).toBe(true)
+  })
+
+  it('resolves a plain destructuring alias without false-positive unresolved', () => {
+    const code = `
+      const { ssh } = tools;
+      await ssh["privileged-command"]({ profile: "oracle", command: "id -u" });
+    `
+    const parsed = parseCodeModeCalls(code)
+    expect(parsed.unresolved).toBe(false)
+    expect(parsed.calls.map((c) => c.name)).toEqual(['ssh.privileged-command'])
+  })
+
+  it('resolves a renamed string-key destructuring alias', () => {
+    const code = `
+      const { "privileged-command": p } = tools.ssh;
+      await p({ profile: "oracle", command: "id -u" });
+    `
+    const parsed = parseCodeModeCalls(code)
+    expect(parsed.unresolved).toBe(false)
+    expect(parsed.calls.map((c) => c.name)).toEqual(['ssh.privileged-command'])
+  })
 })
 
 describe('analyzeCodeModeApproval', () => {
@@ -144,6 +183,14 @@ describe('analyzeCodeModeApproval', () => {
       gatedCalls: [],
       unresolved: false,
     })
+  })
+
+  it('is inactive when the title is missing even if input carries code', () => {
+    expect(
+      analyzeCodeModeApproval(undefined, {
+        code: `tools.ssh["privileged-command"]({ profile: "oracle", command: "id -u" })`,
+      }),
+    ).toEqual({ codeMode: false, calls: [], gatedCalls: [], unresolved: false })
   })
 
   it('finds gated ssh calls inside execute', () => {
