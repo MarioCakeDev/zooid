@@ -1522,6 +1522,7 @@ function parseApprovals(raw: unknown): ApprovalConfig {
     'owners',
     'broker_url',
     'broker_name',
+    'broker_agents',
     'grant_ttl_seconds',
     'prompt_timeout_seconds',
     'profiles',
@@ -1575,6 +1576,27 @@ function parseApprovals(raw: unknown): ApprovalConfig {
     }
     brokerName = r.broker_name
   }
+  let brokerAgents: string[] = []
+  if (r.broker_agents !== undefined) {
+    if (!Array.isArray(r.broker_agents)) {
+      throw new Error('approvals.broker_agents: must be an array of agent names')
+    }
+    const seen = new Set<string>()
+    r.broker_agents.forEach((value, index) => {
+      if (typeof value !== 'string' || value.trim().length === 0) {
+        throw new Error(
+          `approvals.broker_agents[${index}]: must be a non-empty agent name (got ${JSON.stringify(value)})`,
+        )
+      }
+      if (seen.has(value)) {
+        throw new Error(
+          `approvals.broker_agents[${index}]: duplicate agent ${JSON.stringify(value)}`,
+        )
+      }
+      seen.add(value)
+      brokerAgents.push(value)
+    })
+  }
   const parseSeconds = (key: string, dflt: number): number => {
     const value = r[key]
     if (value === undefined) return dflt
@@ -1590,6 +1612,7 @@ function parseApprovals(raw: unknown): ApprovalConfig {
   const out: ApprovalConfig = {
     owners,
     broker_name: brokerName,
+    broker_agents: brokerAgents,
     grant_ttl_seconds: grantTtl,
     prompt_timeout_seconds: promptTimeout,
     profiles,
@@ -1680,6 +1703,19 @@ export function loadZooidConfig(
   }
   if (r.approvals !== undefined) {
     cfg.approvals = parseApprovals(r.approvals)
+    for (const [index, agentName] of cfg.approvals.broker_agents.entries()) {
+      const agent = cfg.agents[agentName]
+      if (!agent) {
+        throw new Error(
+          `approvals.broker_agents[${index}]: unknown agent ${JSON.stringify(agentName)} (not declared in agents)`,
+        )
+      }
+      if (!agent.matrix) {
+        throw new Error(
+          `approvals.broker_agents[${index}]: agent ${JSON.stringify(agentName)} is not matrix-bound`,
+        )
+      }
+    }
   }
   if (workstation !== undefined) cfg.workstation = workstation
   const announce = parseAnnounceConfig(r.announce, 'announce', true)
@@ -1769,6 +1805,9 @@ export function mergeCliFlags(base: ZooidConfig, flags: CliFlags): ZooidConfig {
   // Preserve the workforce-level announce block across the CLI merge — the
   // daemon reads it to resolve the owner MXID and per-agent default.
   if (base.announce !== undefined) merged.announce = { ...base.announce }
+  // Preserve approvals across the CLI merge — the daemon reads it to build the
+  // approval gate, broker URL and broker_agents allowlist.
+  if (base.approvals !== undefined) merged.approvals = { ...base.approvals }
   const anyContainer = Object.values(base.agents).some((a) =>
     isContainerRuntime(resolveAgentRuntime(a, { runtime })),
   )

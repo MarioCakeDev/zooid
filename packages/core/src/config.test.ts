@@ -357,6 +357,24 @@ describe('mergeCliFlags', () => {
     expect(merged.announce).not.toBe(base.announce)
   })
 
+  it('preserves the approvals block (including broker_agents) through merge', () => {
+    const base = baseConfig({
+      approvals: {
+        owners: ['@owner:example.org'],
+        broker_url: 'http://ssh-broker.coolify.lan/mcp',
+        broker_name: 'ssh',
+        broker_agents: ['qa'],
+        grant_ttl_seconds: 900,
+        prompt_timeout_seconds: 120,
+        profiles: {},
+        agents: {},
+      },
+    })
+    const merged = mergeCliFlags(base, {})
+    expect(merged.approvals).toEqual(base.approvals)
+    expect(merged.approvals).not.toBe(base.approvals)
+  })
+
   it('accepts --runtime docker from CLI flags (no auto-default image)', () => {
     const merged = mergeCliFlags(baseConfig(), { runtime: 'docker' })
     expect(merged.runtime).toBe('docker')

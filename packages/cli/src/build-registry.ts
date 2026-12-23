@@ -376,12 +376,12 @@ function buildExtraMcpSpawns(
   const gate = opts.approvalGate
   const broker = opts.sshBroker
   const brokerName = broker.name ?? cfg.approvals?.broker_name ?? 'ssh'
+  const allowlist = cfg.approvals?.broker_agents ?? []
+  if (allowlist.length === 0) return undefined
   const result: Record<string, ExtraMcpSpawnFactory | undefined> = {}
-  for (const [name, agent] of Object.entries(cfg.agents)) {
-    if (!agent.matrix) {
-      result[name] = undefined
-      continue
-    }
+  for (const name of allowlist) {
+    const agent = cfg.agents[name]
+    if (!agent?.matrix) continue
     result[name] = async (threadRoot, channelId, sessionKey) => {
       const sessionToken = gate.issueSessionToken({
         agentName: name,
@@ -397,7 +397,7 @@ function buildExtraMcpSpawns(
       }
     }
   }
-  return result
+  return Object.keys(result).length > 0 ? result : undefined
 }
 
 function buildContextSpawns(

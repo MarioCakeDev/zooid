@@ -38,6 +38,7 @@ function makeGate(overrides: Partial<ApprovalConfig> = {}) {
     config: {
       owners: [OWNER],
       broker_name: 'ssh',
+      broker_agents: [AGENT_NAME],
       grant_ttl_seconds: 900,
       prompt_timeout_seconds: 5,
       profiles: {},

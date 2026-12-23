@@ -12,9 +12,11 @@ store live in the zooid daemon (and its config lives in `zooid.yaml`, owned by
 infra, not in an agent-writable workspace). The remote `ssh-broker` service
 holds the SSH keys and asks the daemon before every host action.
 
-- Agent → broker: remote MCP endpoint injected per ACP session by the daemon,
-  authenticated with a per-session opaque bearer token (`Authorization` header)
-  minted by the daemon and bound to `(agent, room, thread, sessionKey)`.
+- Agent → broker: remote MCP endpoint injected per ACP session by the daemon
+  only for agents explicitly listed in `approvals.broker_agents`, authenticated
+  with a per-session opaque bearer token (`Authorization` header) minted by the
+  daemon and bound to `(agent, room, thread, sessionKey)`. Agents not on the
+  allowlist get no broker MCP server and no session token.
 - Broker → daemon: internal HTTP API authenticated with the broker **service**
   credential (`APPROVAL_GATE_SERVICE_TOKEN`) plus the agent's session token.
 - Only Matrix users in `approvals.owners` (or `transports.matrix.admins` when
@@ -84,6 +86,7 @@ approvals:
   owners: ["@mario:mariocake.de"] # fallback: transports.matrix.admins
   broker_url: http://ssh-broker.coolify.lan/mcp # or env SSH_BROKER_MCP_URL
   broker_name: ssh
+  broker_agents: [infra, infra-local] # default: [] (no agent gets the broker)
   grant_ttl_seconds: 900
   prompt_timeout_seconds: 120
   profiles:
@@ -104,11 +107,19 @@ Daemon env:
 
 `approvals` is optional; without it the gate, API and broker MCP injection are
 disabled (existing behaviour unchanged). With `approvals` present and a matrix
-transport, the daemon starts the internal API, mints session tokens, injects
-the remote HTTP MCP server into each Matrix-bound agent's ACP
-`session/new`/`loadSession`/`resumeSession` `mcpServers`, and revokes tokens
-when the ACP session ends. `prompt_timeout_seconds` must be shorter than the
-broker's `APPROVAL_GATE_TIMEOUT_MS`.
+transport, the daemon starts the internal API and injects the remote HTTP MCP
+server only into the ACP `session/new`/`loadSession`/`resumeSession`
+`mcpServers` of agents listed in `approvals.broker_agents`; those agents get a
+per-session token minted and revoked when the ACP session ends. All other
+agents get no broker server, no token and no broker tools.
+
+`broker_agents` is a strict allowlist and defaults to `[]`: if it is absent or
+empty, no agent receives the broker injection, so a missing field or config
+typo cannot widen SSH access. Entries must be unique names of matrix-bound
+agents declared in `agents`; unknown names, duplicates and non-matrix agents
+are rejected at config load. Approval policy, grants and session-token
+behaviour for allowlisted agents are unchanged. `prompt_timeout_seconds` must
+be shorter than the broker's `APPROVAL_GATE_TIMEOUT_MS`.
 
 ## Internal approval API contract
 
@@ -160,4 +171,8 @@ tokens are never logged. Query example:
 - `packages/cli/src/daemon/approval-api.test.ts`,
   `packages/cli/src/build-registry.approvals.test.ts`,
   `packages/acp-client/src/acp-client.extra-mcp.test.ts` — API auth/contract,
-  session-token MCP injection, revocation on session end.
+  allowlisted-only session-token MCP injection (absent/empty list injects
+  nothing; non-allowlisted matrix agents get no token/server), revocation on
+  session end; `packages/core/src/config.approvals.test.ts` covers
+  `broker_agents` parsing, defaults and validation (unknown/duplicate/
+  non-matrix).
