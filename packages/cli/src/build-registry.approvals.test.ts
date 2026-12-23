@@ -31,9 +31,24 @@ const matrixCfg: ZooidConfig = {
         trigger: 'mention',
       },
     },
+    dev: {
+      name: 'dev',
+      workdir: '/tmp',
+      hooks: {},
+      acp: { command: 'fake', args: [] },
+      approval_timeout_ms: 0,
+      session_idle_timeout_ms: 600_000,
+      matrix: {
+        transport: 'mx',
+        user_id: '@dev:hs',
+        rooms: [{ alias: '!r:hs' }],
+        trigger: 'mention',
+      },
+    },
   },
   hooks: {},
   triggers: {},
+  approvals: { broker_agents: ['infra'] },
 } as unknown as ZooidConfig
 
 function opts() {
@@ -45,7 +60,7 @@ function opts() {
 }
 
 describe('buildAcpRegistry — per-session SSH broker wiring', () => {
-  it('mints a session token and returns an HTTP MCP server spec for matrix agents', async () => {
+  it('mints a session token and returns an HTTP MCP server spec only for allowlisted matrix agents', async () => {
     const gate = {
       issueSessionToken: vi.fn(() => 'session-token-abc'),
       revokeSessionTokens: vi.fn(() => 1),
@@ -57,7 +72,10 @@ describe('buildAcpRegistry — per-session SSH broker wiring', () => {
     })
     const factory = registry.opts.extraMcpSpawns?.infra
     expect(factory).toBeTypeOf('function')
+    expect(registry.opts.extraMcpSpawns?.dev).toBeUndefined()
+    expect(Object.keys(registry.opts.extraMcpSpawns ?? {})).toEqual(['infra'])
     const spec = await factory!('$thread', '!room:hs', '$thread|$call')
+    expect(gate.issueSessionToken).toHaveBeenCalledTimes(1)
     expect(gate.issueSessionToken).toHaveBeenCalledWith({
       agentName: 'infra',
       roomId: '!room:hs',
@@ -70,6 +88,49 @@ describe('buildAcpRegistry — per-session SSH broker wiring', () => {
       url: 'http://ssh-broker.coolify.lan/mcp',
       headers: [{ name: 'Authorization', value: 'Bearer session-token-abc' }],
     })
+  })
+
+  it('does not inject the broker for any agent when broker_agents is absent or empty', () => {
+    const gate = {
+      issueSessionToken: vi.fn(() => 'session-token-abc'),
+      revokeSessionTokens: vi.fn(() => 1),
+    }
+    const absent = structuredClone(matrixCfg)
+    delete absent.approvals
+    expect(
+      buildAcpRegistry(absent, {
+        ...opts(),
+        approvalGate: gate as never,
+        sshBroker: { url: 'http://ssh-broker.coolify.lan/mcp' },
+      }).opts.extraMcpSpawns,
+    ).toBeUndefined()
+
+    const empty = structuredClone(matrixCfg)
+    empty.approvals = { broker_agents: [] } as never
+    expect(
+      buildAcpRegistry(empty, {
+        ...opts(),
+        approvalGate: gate as never,
+        sshBroker: { url: 'http://ssh-broker.coolify.lan/mcp' },
+      }).opts.extraMcpSpawns,
+    ).toBeUndefined()
+    expect(gate.issueSessionToken).not.toHaveBeenCalled()
+  })
+
+  it('skips an allowlisted agent without a matrix binding', () => {
+    const nonMatrix = structuredClone(matrixCfg)
+    nonMatrix.approvals = { broker_agents: ['infra'] } as never
+    delete nonMatrix.agents.infra!.matrix
+    ;(nonMatrix.agents.infra as { http?: unknown }).http = { transport: 'http' }
+    const registry = buildAcpRegistry(nonMatrix, {
+      ...opts(),
+      approvalGate: {
+        issueSessionToken: vi.fn(),
+        revokeSessionTokens: vi.fn(),
+      } as never,
+      sshBroker: { url: 'http://ssh-broker.coolify.lan/mcp' },
+    })
+    expect(registry.opts.extraMcpSpawns).toBeUndefined()
   })
 
   it('revokes session tokens when the ACP session ends', () => {

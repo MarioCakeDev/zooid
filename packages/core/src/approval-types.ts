@@ -32,6 +32,12 @@ export interface ApprovalConfig {
   broker_url?: string
   /** MCP server/tool namespace shown in prompts (default `ssh`). */
   broker_name: string
+  /**
+   * Agents allowed to receive the remote broker MCP injection. Defaults to
+   * empty: when omitted no agent gets the broker server or a session token.
+   * Names must be declared matrix-bound agents in `agents`.
+   */
+  broker_agents: string[]
   /** L1 reusable grant lifetime in seconds (default 900 = 15 min). */
   grant_ttl_seconds: number
   /** How long a Matrix approval prompt waits before failing closed. */

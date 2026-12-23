@@ -15,6 +15,7 @@ function baseConfig(overrides: Partial<ApprovalConfig> = {}): ApprovalConfig {
   return {
     owners: [OWNER],
     broker_name: 'ssh',
+    broker_agents: [],
     grant_ttl_seconds: 900,
     prompt_timeout_seconds: 10,
     profiles: {

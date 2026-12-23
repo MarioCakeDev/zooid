@@ -24,6 +24,7 @@ describe('resolveApprovalPosture', () => {
   const config = {
     owners: ['@owner:example.org'],
     broker_name: 'ssh',
+    broker_agents: ['dev'],
     grant_ttl_seconds: 900,
     prompt_timeout_seconds: 120,
     profiles: {
