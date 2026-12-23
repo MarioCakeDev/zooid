@@ -14,9 +14,9 @@ export interface RegisteredApproval {
   toolKind?: string
   toolTitle?: string
   toolInput?: unknown
-  /** True when this approval wraps a Code Mode (`execute`) request. */
+  /** Optional display hint that this approval wraps a Code Mode (`execute`) request. */
   codeMode?: boolean
-  /** Concrete gated nested calls found in the Code Mode script. */
+  /** Optional cosmetic nested calls to name in the approval prompt. */
   gatedCalls?: ApprovalToolCall[]
   options: ApprovalRequest['options']
   decisionPromise: Promise<ApprovalDecision>

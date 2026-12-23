@@ -235,13 +235,6 @@ export interface AgentConfig {
    */
   approval_timeout_ms: number
   /**
-   * Nested tool names that arm the approval gate when invoked from Code Mode's
-   * `execute` wrapper (e.g. `ssh.privileged-command`). A Code Mode script that
-   * calls none of these is auto-allowed. Unset = ssh-mcp's privileged and
-   * destructive commands.
-   */
-  code_mode_gated_tools?: string[]
-  /**
    * How long a dispatched prompt may produce *nothing at all* before the
    * session is declared wedged, discarded, and the prompt replayed on a fresh
    * session. Duration string like `"5m"`. Undefined = client default (5m).
