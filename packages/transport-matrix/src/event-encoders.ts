@@ -425,7 +425,11 @@ function renderGatedCallDetails(call: GatedCallView): string | undefined {
   return undefined
 }
 
-/** Render a Code Mode (`execute`) approval with its concrete nested calls and full script. */
+/**
+ * Render a Code Mode (`execute`) approval. The full script is always shown in
+ * a fenced block; any `gated_calls` headline is optional cosmetic enrichment
+ * (the daemon itself does not parse the script and never auto-allows).
+ */
 function renderCodeModeApproval(
   content: Record<string, unknown>,
   who: string,
@@ -553,9 +557,20 @@ function renderDirectApproval(content: Record<string, unknown>, who: string): st
   return [header, ...sections].join('\n\n')
 }
 
+/**
+ * Return `tool_input.code` when it is a string (including an empty one). Code
+ * Mode approval rendering is detected from the wrapper title + this field, not
+ * from any static analysis of the script.
+ */
+function inputCode(input: unknown): string | undefined {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) return undefined
+  const code = (input as Record<string, unknown>).code
+  return typeof code === 'string' ? code : undefined
+}
+
 function isCodeModeApproval(content: Record<string, unknown>, code: string | undefined): boolean {
   if (content.code_mode === true) return true
-  if (!code) return false
+  if (code === undefined) return false
   const title = nonEmptyString(content.tool_title)
   return title ? toolHead(title) === 'execute' || toolHead(title) === 'code' : false
 }
@@ -572,9 +587,9 @@ export function toActivityNoticeBody(
   if (nonEmptyString(content.body)) return null
   if (eventType === 'dev.zooid.approval_request') {
     const who = nonEmptyString(agentName) ?? 'An agent'
-    const code = inputString(content.tool_input, 'code')
+    const code = inputCode(content.tool_input)
     const body = isCodeModeApproval(content, code)
-      ? renderCodeModeApproval(content, who, nonEmptyString(content.tool_title), code!)
+      ? renderCodeModeApproval(content, who, nonEmptyString(content.tool_title), code ?? '')
       : renderDirectApproval(content, who)
     return capTextBytes(body, APPROVAL_BODY_MAX_BYTES)
   }

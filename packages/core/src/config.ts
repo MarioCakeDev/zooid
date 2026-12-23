@@ -130,23 +130,6 @@ function parseApprovalTimeout(name: string, raw: unknown): number {
   return parseAgentDurationMs(name, 'approval_timeout', raw, 0)
 }
 
-function parseCodeModeGatedTools(name: string, raw: unknown): string[] | undefined {
-  if (raw === undefined) return undefined
-  if (!Array.isArray(raw)) {
-    throw new Error(`agents.${name}.code_mode_gated_tools must be an array of tool names`)
-  }
-  const out: string[] = []
-  for (const [index, value] of raw.entries()) {
-    if (typeof value !== 'string' || value.trim().length === 0) {
-      throw new Error(
-        `agents.${name}.code_mode_gated_tools[${index}] must be a non-empty string`,
-      )
-    }
-    out.push(value.trim())
-  }
-  return out
-}
-
 /**
  * `agents.<name>.first_response_timeout`: how long a dispatched prompt may
  * produce *nothing at all* before the session is declared wedged and the
@@ -957,7 +940,6 @@ function parseAgents(
     }
     const acp = parseAcpBlock(name, entry.acp)
     const approval_timeout_ms = parseApprovalTimeout(name, entry.approval_timeout)
-    const code_mode_gated_tools = parseCodeModeGatedTools(name, entry.code_mode_gated_tools)
     const first_response_timeout_ms = parseFirstResponseTimeout(name, entry.first_response_timeout)
     const session_idle_timeout_ms = parseSessionIdleTimeout(name, entry.session_idle_timeout)
     const process_idle_timeout_ms = parseProcessIdleTimeout(name, entry.process_idle_timeout)
@@ -1063,9 +1045,6 @@ function parseAgents(
       acp,
       approval_timeout_ms,
       session_idle_timeout_ms,
-    }
-    if (code_mode_gated_tools !== undefined) {
-      agentCfg.code_mode_gated_tools = code_mode_gated_tools
     }
     // Undefined means "use the AcpClient default" — the per-agent override is
     // an override, not a second source of truth for the same number.

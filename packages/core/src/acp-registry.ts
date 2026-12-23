@@ -700,7 +700,6 @@ export class AcpAgentRegistry implements AcpRegistry {
       sessionIdleTimeoutMs: cfg.session_idle_timeout_ms,
       contextSpawn: this.opts.contextSpawns?.[name],
       timeouts: this.resolveTimeouts(name),
-      gatedTools: cfg.code_mode_gated_tools,
     })
     try {
       await client.start()

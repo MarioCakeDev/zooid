@@ -168,6 +168,11 @@ export interface PlanEvent {
   entries: PlanEntry[]
 }
 
+/**
+ * Optional cosmetic description of a nested call for display in an approval
+ * prompt. The daemon does not extract these or use them for permission
+ * decisions; transports render the full Code Mode script as ground truth.
+ */
 export interface ApprovalToolCall {
   /** MCP server/namespace the nested call targets (`ssh`, `github`, …). */
   server: string
@@ -175,9 +180,9 @@ export interface ApprovalToolCall {
   tool: string
   /** Qualified display name (`ssh.privileged-command`). */
   name: string
-  /** Literal arguments parsed from the call site, when available. */
+  /** Literal arguments, when available. */
   input?: unknown
-  /** Raw argument source when it could not be parsed into `input`. */
+  /** Raw argument source when it could not be split into `input`. */
   rawArgs?: string
 }
 
@@ -191,13 +196,13 @@ export interface ApprovalRequest {
   /** Raw structured tool input, shape varies by kind. */
   toolInput?: unknown
   /**
-   * True when this request is a Code Mode (`execute`/`code`) wrapper call whose
-   * script was inspected by the daemon. See `code-mode.ts`.
+   * Optional display hint that this request is a Code Mode (`execute`/`code`)
+   * wrapper call. Never used to allow or skip the prompt.
    */
   codeMode?: boolean
   /**
-   * Concrete gated nested calls found inside a Code Mode script; the approval
-   * prompt names these instead of only the wrapper tool.
+   * Optional cosmetic nested calls to name in the approval prompt. Never used
+   * for permission decisions; the daemon always prompts with the full script.
    */
   gatedCalls?: ApprovalToolCall[]
   options: Array<{ optionId: string; name: string; kind: string }>

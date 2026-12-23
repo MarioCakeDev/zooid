@@ -81,21 +81,20 @@ Modules:
 - `packages/transport-matrix/src/transport.ts` — correlation maps
   (`approvalByEvent` / `approvalMeta`), `handleApprovalReaction`,
   `maybeHandleApprovalMessage`, `postApprovalNotice`.
-- `packages/acp-client/src/code-mode.ts` (+ `.test.ts`, `.permission.test.ts`) —
-  Code Mode approval analysis: parses nested `tools.<server>.<tool>` calls out of
-  the `execute` script, auto-allows a script with no gated nested call (and never
-  auto-allows an unresolved/dynamic script), and exposes the gated calls on
-  `ApprovalRequest`. Default gated tools are ssh-mcp's privileged/destructive
-  commands; per-agent `code_mode_gated_tools` overrides the policy.
+- `packages/acp-client/src/approval.permission.test.ts` — every permission
+  request reaching the daemon goes to a human; nothing is auto-allowed by
+  statically analysing the Code Mode script (the earlier hand-rolled JS
+  tokenizer/scanner was removed after the owner challenged it).
 - `packages/transport-matrix/src/event-encoders.ts` (+ `.test.ts`) — the approval
   prompt renders the concrete action and full payload: ssh profile + full
   command, write/edit path + diff/content preview, read/grep path/pattern,
-  generic tool input, and for Code Mode the gated nested call(s) plus the full
-  script in a fenced block (no 160/1800-char glance clamp; only an explicit
-  `[truncated: …]` payload/body cap, plus 48 KB event-content bound so the
-  custom approve event fits Matrix's 64 KiB limit).
-- `packages/core/src/approval-correlator.ts` — forwards `codeMode` / `gatedCalls`
-  to Matrix; `packages/core/src/config.ts` parses `code_mode_gated_tools`.
+  generic tool input, and for Code Mode the full script in a fenced block
+  (detected from the wrapper title + `tool_input.code`, no script parsing; no
+  160/1800-char glance clamp; only an explicit `[truncated: …]` payload/body
+  cap, plus 48 KB event-content bound so the custom approve event fits Matrix's
+  64 KiB limit).
+- `packages/core/src/approval-correlator.ts` — forwards optional `codeMode` /
+  `gatedCalls` display fields to Matrix; no permission decision uses them.
 - `packages/core/src/approval-correlator.ts` — `resolveById` / `get` and a
   `'resolved'` event so transports can drop correlation state.
 

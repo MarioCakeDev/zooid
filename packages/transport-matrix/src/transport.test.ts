@@ -646,7 +646,67 @@ describe('matrix transport /transactions', () => {
     expect(reactions.map((c) => c.content?.['m.relates_to']?.key).sort()).toEqual(['👍', '👎'].sort())
   })
 
-  it('forwards Code Mode analysis in the approval event and renders concrete gated calls', async () => {
+  it('prompts with the full Code Mode script from the wrapper title and input alone', async () => {
+    const { transport, approvals, client } = makeTransport()
+    await postTxn(transport.app, {
+      events: [
+        {
+          type: 'm.room.message',
+          event_id: '$root',
+          room_id: '!r:example.com',
+          sender: '@alice:example.com',
+          content: {
+            msgtype: 'm.text',
+            body: 'hi',
+            'm.mentions': { user_ids: ['@architect:example.com'] },
+          },
+        },
+      ],
+    })
+    await settleTurn()
+    const script = `const name = "privileged-command";\nawait tools.ssh[name]({ profile: "oracle", command: "id -u" });\n// malformed ((`
+    approvals.emit('registered', {
+      approvalId: 'a2b',
+      sessionId: 'sess-$root',
+      toolCallId: 't2b',
+      toolTitle: 'execute',
+      toolInput: { code: script },
+      options: [{ optionId: 'allow_once', name: 'Allow', kind: 'allow_once' }],
+    })
+    await new Promise((r) => setImmediate(r))
+
+    expect(client.sendCustomEvent).toHaveBeenCalledWith(
+      expect.objectContaining({
+        eventType: 'dev.zooid.approval_request',
+        content: expect.objectContaining({
+          approval_id: 'a2b',
+          tool_title: 'execute',
+          tool_input: { code: script },
+        }),
+      }),
+    )
+    const approval = (client.sendCustomEvent as unknown as { mock: { calls: unknown[][] } }).mock.calls
+      .map((c) => c[0] as { eventType?: string; content?: Record<string, unknown> })
+      .find((c) => c.eventType === 'dev.zooid.approval_request' && c.content?.approval_id === 'a2b')
+    expect(approval?.content).not.toHaveProperty('gated_calls')
+    expect(approval?.content).not.toHaveProperty('code_mode')
+
+    const prompt = (client.sendMessage as unknown as { mock: { calls: unknown[][] } }).mock.calls
+      .map((c) => c[0] as { content?: { msgtype?: string; body?: string } })
+      .find((c) => c.content?.body?.includes('Code Mode script:'))
+    expect(prompt?.content?.msgtype).toBe('m.text')
+    expect(prompt?.content?.body).toContain(
+      '🔐 architect wants to run a Code Mode script (execute) — react 👍/👎',
+    )
+    expect(prompt?.content?.body).toContain(script)
+    expect(prompt?.content?.body).not.toContain('wants to use: execute')
+    const reactions = (client.sendCustomEvent as unknown as { mock: { calls: unknown[][] } }).mock.calls
+      .map((c) => c[0] as { eventType?: string; content?: { 'm.relates_to'?: { key?: string } } })
+      .filter((c) => c.eventType === 'm.reaction')
+    expect(reactions.map((c) => c.content?.['m.relates_to']?.key).sort()).toEqual(['👍', '👎'].sort())
+  })
+
+  it('forwards optional Code Mode display fields and renders gated calls when supplied', async () => {
     const { transport, approvals, client } = makeTransport()
     await postTxn(transport.app, {
       events: [

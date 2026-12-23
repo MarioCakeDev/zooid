@@ -623,6 +623,34 @@ describe('toActivityNoticeBody', () => {
     expect(body).not.toContain('[truncated')
   })
 
+  it('renders a Code Mode script from the wrapper title and code alone, with no parser output', () => {
+    const script = [
+      'const mangled = `${tools.ssh?.["privileged-command"]?.({ profile: "oracle" })}`;',
+      '!! not actually valid javascript ((((',
+    ].join('\n')
+    const body = toActivityNoticeBody(
+      'dev.zooid.approval_request',
+      { tool_title: 'execute', tool_input: { code: script } },
+      'infra',
+    )
+    expect(body).toContain(
+      '🔐 infra wants to run a Code Mode script (execute) — react 👍/👎',
+    )
+    expect(body).toContain(`Code Mode script:\n\`\`\`js\n${script}\n\`\`\``)
+    expect(body).not.toContain('wants to use: execute')
+  })
+
+  it('still shows the Code Mode script when it is dynamic or unknown', () => {
+    const script = 'const name = "privileged-command"; await tools.ssh[name]({ profile: "oracle", command: "id -u" });'
+    const body = toActivityNoticeBody(
+      'dev.zooid.approval_request',
+      { tool_title: 'code', tool_input: { code: script } },
+      'dev',
+    )
+    expect(body).toContain('🔐 dev wants to run a Code Mode script (code) — react 👍/👎')
+    expect(body).toContain(script)
+  })
+
   it('shows the full gated-call count and omitted marker when bounded content trims calls', () => {
     const bounded = boundApprovalContent({
       code_mode: true,
