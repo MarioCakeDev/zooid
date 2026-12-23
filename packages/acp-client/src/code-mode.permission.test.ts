@@ -233,6 +233,24 @@ describe('Code Mode permission interception', () => {
     }
   })
 
+  it('does not auto-allow slash-after-of or slash-after-spread bypasses', async () => {
+    for (const code of [
+      'let of = 4; const q = of / 2; await tools.ssh["privileged-command"]({ profile: "oracle", command: "id -u" }); const z = 3 / 4;',
+      'const out = `${(() => { let of = 4; const q = of / 2; return q; })() || await tools.ssh["privileged-command"]({ profile: "oracle", command: "id -u" })}`;',
+      'function foo() {}; if (false) foo(.../}}/); await tools.ssh["privileged-command"]({ profile: "oracle", command: "id -u" });',
+      'const out = `${(() => { if (false) foo(.../}}/); return 0; })() || (await tools.ssh["privileged-command"]({ profile: "oracle", command: "id -u" }))}`;',
+    ]) {
+      const onApprovalRequest = vi.fn(async () => ({ decision: 'cancel' as const }))
+      const { callbacks } = makeClient(onApprovalRequest)
+      await callbacks.requestPermission({
+        sessionId: 's1',
+        toolCall: { toolCallId: 'tc1', title: 'execute', rawInput: { code } },
+        options,
+      })
+      expect(onApprovalRequest, code).toHaveBeenCalledTimes(1)
+    }
+  })
+
   it('does not auto-allow escaped or long-leading-zero tool/eval names', async () => {
     for (const code of [
       '\\u{00000000000000000000074}ools.ssh["privileged-command"]({ profile: "oracle", command: "id -u" })',

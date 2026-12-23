@@ -263,6 +263,26 @@ describe('parseCodeModeCalls', () => {
     }
   })
 
+  it('fails closed on slash after contextual identifier of', () => {
+    for (const code of [
+      'let of = 4; const q = of / 2; await tools.ssh["privileged-command"]({ profile: "oracle", command: "id -u" }); const z = 3 / 4;',
+      'const out = `${(() => { let of = 4; const q = of / 2; return q; })() || await tools.ssh["privileged-command"]({ profile: "oracle", command: "id -u" })}`;',
+    ]) {
+      expect(parseCodeModeCalls(code).unresolved, code).toBe(true)
+    }
+  })
+
+  it('recognises regex literals after spread ...', () => {
+    for (const code of [
+      'function foo() {}; if (false) foo(.../}}/); await tools.ssh["privileged-command"]({ profile: "oracle", command: "id -u" });',
+      'const out = `${(() => { if (false) foo(.../}}/); return 0; })() || (await tools.ssh["privileged-command"]({ profile: "oracle", command: "id -u" }))}`;',
+    ]) {
+      const parsed = parseCodeModeCalls(code)
+      expect(parsed.calls.map((c) => c.name), code).toContain('ssh.privileged-command')
+      expect(parsed.unresolved, code).toBe(false)
+    }
+  })
+
   it('marks computed destructuring keys as unresolved', () => {
     const parsed = parseCodeModeCalls(
       `const { ["privileged-command"]: p } = tools.ssh; await p({ profile: "oracle", command: "id -u" });`,

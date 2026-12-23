@@ -432,6 +432,12 @@ function tokenize(code: string): Token[] {
       tokens.push({ kind: 'number', value, raw: value, start, end: i })
       continue
     }
+    if (ch === '.' && code[i + 1] === '.' && code[i + 2] === '.') {
+      const spread = '...'
+      tokens.push({ kind: 'punct', value: spread, raw: spread, start: i, end: i + 3 })
+      i += 3
+      continue
+    }
     if ((ch === '+' || ch === '-') && code[i + 1] === ch) {
       const pair = ch + ch
       tokens.push({ kind: 'punct', value: pair, raw: pair, start: i, end: i + 2 })
@@ -565,6 +571,12 @@ function skipTemplateExpression(
       sawNewline = false
       continue
     }
+    if (ch === '.' && code[i + 1] === '.' && code[i + 2] === '.') {
+      i += 3
+      last = { kind: 'punct', value: '...' }
+      sawNewline = false
+      continue
+    }
     if ((ch === '+' || ch === '-') && code[i + 1] === ch) {
       // Postfix/prefix ++/-- leaves a value on the left for slash
       // classification; `y++ / 2` is division, never a regex.
@@ -610,8 +622,9 @@ function skipTemplateExpression(
         }
         break
       }
-      last =
-        !propertyAccess && REGEX_PRECEDING_KEYWORDS.has(word)
+      last = !propertyAccess && word === 'of'
+        ? { kind: 'punct', value: 'of' }
+        : !propertyAccess && REGEX_PRECEDING_KEYWORDS.has(word)
           ? { kind: 'keyword' }
           : { kind: 'value' }
       sawNewline = false
@@ -652,6 +665,7 @@ const REGEX_PRECEDING_PUNCT = new Set([
   '<',
   '>',
   '/',
+  '...',
 ])
 
 const REGEX_PRECEDING_KEYWORDS = new Set([
@@ -661,7 +675,6 @@ const REGEX_PRECEDING_KEYWORDS = new Set([
   'typeof',
   'instanceof',
   'in',
-  'of',
   'new',
   'delete',
   'void',
@@ -687,6 +700,9 @@ function slashKindForToken(tokens: Token[]): SlashKind {
     if (before?.kind === 'punct' && (before.value === '.' || before.value === '#')) {
       return 'division'
     }
+    // `of` is a contextual keyword: `of / 2` (identifier) and `for (x of /re/)`
+    // cannot be told apart lexically. Fail closed rather than swallow code.
+    if (prev.value === 'of') return 'ambiguous'
     return REGEX_PRECEDING_KEYWORDS.has(prev.value) ? 'regex' : 'division'
   }
   if (prev.kind === 'punct') {
