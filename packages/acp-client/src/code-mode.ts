@@ -135,9 +135,14 @@ export function parseCodeModeCalls(code: string): ParsedCodeModeCalls {
     if (!isTools && !aliasBase) continue
     // Property names and object keys are not references to the tools object.
     const prev = tokens[i - 1]
-    if (prev && prev.kind === 'punct' && (prev.value === '.' || prev.value === '[')) continue
+    if (prev && prev.kind === 'punct' && prev.value === '.') continue
     const next = tokens[i + 1]
-    if (next && next.kind === 'punct' && next.value === ':') continue
+    const isObjectKey =
+      next?.kind === 'punct' &&
+      next.value === ':' &&
+      prev?.kind === 'punct' &&
+      (prev.value === '{' || prev.value === ',')
+    if (isObjectKey) continue
 
     if (consumedInAliases.has(i)) continue
 
@@ -229,12 +234,19 @@ export function parseCodeModeCalls(code: string): ParsedCodeModeCalls {
   // declaration means the script does something dynamic with the tools object.
   for (let i = 0; i < tokens.length; i++) {
     const tok = tokens[i]!
+    const prevTok = tokens[i - 1]
+    const nextTok = tokens[i + 1]
+    const isObjectKey =
+      nextTok?.kind === 'punct' &&
+      nextTok.value === ':' &&
+      prevTok?.kind === 'punct' &&
+      (prevTok.value === '{' || prevTok.value === ',')
     if (
       tok.kind === 'ident' &&
       tok.value === 'tools' &&
       !consumed.has(i) &&
-      !(tokens[i - 1]?.value === '.' && tokens[i - 1]?.kind === 'punct') &&
-      !(tokens[i + 1]?.value === ':' && tokens[i + 1]?.kind === 'punct')
+      !(prevTok?.value === '.' && prevTok?.kind === 'punct') &&
+      !isObjectKey
     ) {
       unresolved = true
       break
@@ -622,8 +634,8 @@ function skipTemplateExpression(
         }
         break
       }
-      last = !propertyAccess && word === 'of'
-        ? { kind: 'punct', value: 'of' }
+      last = !propertyAccess && (word === 'of' || word === 'await' || word === 'yield')
+        ? { kind: 'punct', value: word }
         : !propertyAccess && REGEX_PRECEDING_KEYWORDS.has(word)
           ? { kind: 'keyword' }
           : { kind: 'value' }
@@ -678,8 +690,9 @@ const REGEX_PRECEDING_KEYWORDS = new Set([
   'new',
   'delete',
   'void',
-  'yield',
-  'await',
+  'break',
+  'continue',
+  'debugger',
   'else',
   'do',
 ])
@@ -700,9 +713,12 @@ function slashKindForToken(tokens: Token[]): SlashKind {
     if (before?.kind === 'punct' && (before.value === '.' || before.value === '#')) {
       return 'division'
     }
-    // `of` is a contextual keyword: `of / 2` (identifier) and `for (x of /re/)`
-    // cannot be told apart lexically. Fail closed rather than swallow code.
-    if (prev.value === 'of') return 'ambiguous'
+    // `of`/`await`/`yield` are contextual keywords: `of / 2` (identifier) and
+    // `for (x of /re/)` cannot be told apart lexically. Fail closed rather
+    // than swallow code.
+    if (prev.value === 'of' || prev.value === 'await' || prev.value === 'yield') {
+      return 'ambiguous'
+    }
     return REGEX_PRECEDING_KEYWORDS.has(prev.value) ? 'regex' : 'division'
   }
   if (prev.kind === 'punct') {
