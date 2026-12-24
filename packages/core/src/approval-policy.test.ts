@@ -13,7 +13,7 @@ function stub(tier: Classification['tier'], rule = `stub:${tier}`): Classificati
   return {
     tier,
     rule,
-    decision: tier === 'L0' ? 'auto-allow' : 'prompt',
+    decision: tier === 'L2' ? 'prompt' : 'auto-allow',
     reason: `stubbed ${tier}`,
     denied: false,
     unclassified: tier === 'unknown',
@@ -26,7 +26,6 @@ describe('resolveApprovalPosture', () => {
     broker_name: 'ssh',
     broker_agents: ['dev'],
     grant_ttl_seconds: 900,
-    prompt_timeout_seconds: 120,
     profiles: {
       oracle: { posture: 'strict' as const },
       maripop: { posture: 'permissive' as const, extra_l0: ['git', 'extra-a'] },
@@ -80,18 +79,28 @@ describe('classifyGateAction', () => {
     expect(calls.every((c) => c.command === 'ls -la')).toBe(true)
   })
 
-  it('read-command refuses a non-L0 command without prompting', () => {
-    const r = classifyGateAction(
-      { tool: 'read-command', profile: 'oracle', command: 'systemctl restart x' },
-      strict,
-      fakeClassifier('L1'),
-    )
-    expect(r).toMatchObject({
-      decision: 'deny',
-      denied: true,
-      rule: 'tool:read-command',
-      tier: 'L1',
-    })
+  it('read-command default-allows non-L0 commands and asks for destructive ones', () => {
+    expect(
+      classifyGateAction(
+        { tool: 'read-command', profile: 'oracle', command: 'systemctl restart x' },
+        strict,
+        fakeClassifier('L1'),
+      ),
+    ).toMatchObject({ decision: 'auto-allow', tier: 'L1' })
+    expect(
+      classifyGateAction(
+        { tool: 'read-command', profile: 'oracle', command: 'mystery' },
+        strict,
+        fakeClassifier('unknown'),
+      ),
+    ).toMatchObject({ decision: 'auto-allow', tier: 'unknown' })
+    expect(
+      classifyGateAction(
+        { tool: 'read-command', profile: 'oracle', command: 'rm -rf /tmp/x' },
+        strict,
+        fakeClassifier('L2'),
+      ),
+    ).toMatchObject({ decision: 'prompt', tier: 'L2' })
   })
 
   it('read-command allows an L0 command', () => {
@@ -104,7 +113,7 @@ describe('classifyGateAction', () => {
     expect(r.tier).toBe('L0')
   })
 
-  it('destructive-command is always L2 unless the classifier hard-denies', () => {
+  it('destructive-command always asks as L2 (one-shot)', () => {
     const forced = classifyGateAction(
       { tool: 'destructive-command', profile: 'oracle', command: 'id' },
       strict,
@@ -116,7 +125,7 @@ describe('classifyGateAction', () => {
       rule: 'L2:destructive-command',
       denied: false,
     })
-    const denied = classifyGateAction(
+    const legacyDeny = classifyGateAction(
       { tool: 'destructive-command', profile: 'oracle', command: 'rm -rf /' },
       strict,
       () => ({
@@ -128,8 +137,12 @@ describe('classifyGateAction', () => {
         unclassified: false,
       }),
     )
-    expect(denied.decision).toBe('deny')
-    expect(denied.rule).toBe('deny:rm-root')
+    expect(legacyDeny).toMatchObject({
+      decision: 'prompt',
+      denied: false,
+      rule: 'deny:rm-root',
+      tier: 'L2',
+    })
   })
 
   it('classifies read-only local/session tools as L0', () => {
@@ -141,14 +154,14 @@ describe('classifyGateAction', () => {
     }
   })
 
-  it('classifies SFTP writes as L1, protected paths as L2 and reads as L0', () => {
+  it('auto-allows SFTP writes/reads by default and asks for protected/block-device paths as L2', () => {
     expect(
       classifyGateAction(
         { tool: 'sftp-upload', profile: 'coolify', remotePath: '/tmp/app.conf' },
         strict,
         fakeClassifier('L0'),
       ),
-    ).toMatchObject({ tier: 'L1', decision: 'prompt', rule: 'L1:sftp-upload' })
+    ).toMatchObject({ tier: 'L1', decision: 'auto-allow', rule: 'L1:sftp-upload' })
     expect(
       classifyGateAction(
         { tool: 'sftp-upload', profile: 'coolify', remotePath: '/etc/hosts' },
@@ -176,11 +189,11 @@ describe('classifyGateAction', () => {
               strict,
               fakeClassifier('L0'),
             )
-      expect(r.decision, tool).toBe(tool.startsWith('sftp-download') || tool === 'sftp-list' ? 'auto-allow' : 'prompt')
+      expect(r.decision, tool).toBe('auto-allow')
     }
   })
 
-  it('fails closed on relative or ".." SFTP paths', () => {
+  it('auto-allows unknown unsafe SFTP paths (broker rejects them) with audit', () => {
     for (const tool of ['sftp-upload', 'sftp-download', 'sftp-list']) {
       for (const remotePath of ['../../etc/passwd', 'etc/passwd', '/tmp/../etc/passwd']) {
         const r = classifyGateAction(
@@ -190,40 +203,46 @@ describe('classifyGateAction', () => {
         )
         expect(r, `${tool} ${remotePath}`).toMatchObject({
           tier: 'unknown',
-          decision: 'prompt',
+          decision: 'auto-allow',
+          unclassified: true,
           rule: 'unknown:sftp-path',
         })
       }
     }
   })
 
-  it('classifies sessions: background mutated command preserves L2/deny, L0/L1 becomes L1', () => {
+  it('auto-allows sessions by default and asks when a background command is destructive', () => {
     expect(
       classifyGateAction(
         { tool: 'open-session', profile: 'coolify', sessionType: 'background', command: 'ls -la' },
         strict,
         fakeClassifier('L0'),
       ),
-    ).toMatchObject({ tier: 'L1', rule: 'L1:open-session' })
+    ).toMatchObject({ tier: 'L1', decision: 'auto-allow', rule: 'L1:open-session' })
     expect(
       classifyGateAction(
         { tool: 'open-session', profile: 'coolify', sessionType: 'background', command: 'rm -rf /tmp/x' },
         strict,
         fakeClassifier('L2', 'L2:rm'),
       ),
-    ).toMatchObject({ tier: 'L2', rule: 'L2:rm' })
+    ).toMatchObject({ tier: 'L2', decision: 'prompt', rule: 'L2:rm' })
     expect(
       classifyGateAction(
         { tool: 'close-session', profile: 'coolify' },
         strict,
         fakeClassifier('L0'),
       ),
-    ).toMatchObject({ tier: 'L1', decision: 'prompt' })
+    ).toMatchObject({ tier: 'L1', decision: 'auto-allow' })
   })
 
-  it('prompts unknown tools fail-closed', () => {
+  it('auto-allows unknown tools with unclassified audit', () => {
     const r = classifyGateAction({ tool: 'mystery', profile: 'coolify' }, strict, fakeClassifier('L0'))
-    expect(r).toMatchObject({ tier: 'unknown', decision: 'prompt', rule: 'unknown:tool:mystery' })
+    expect(r).toMatchObject({
+      tier: 'unknown',
+      decision: 'auto-allow',
+      unclassified: true,
+      rule: 'unknown:tool:mystery',
+    })
   })
 })
 
@@ -252,8 +271,8 @@ describe('real classifier + policy integration', () => {
         { tool: 'run-command', profile: 'oracle', command: 'rm -rf /' },
         strict,
         (c, o) => classifier.classify(c, o),
-      ).decision,
-    ).toBe('deny')
+      ),
+    ).toMatchObject({ tier: 'L2', decision: 'prompt' })
     void vi
   })
 })

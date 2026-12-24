@@ -83,7 +83,6 @@ export {
   resolveApprovalPosture,
   DEFAULT_APPROVAL_BROKER_NAME,
   DEFAULT_APPROVAL_GRANT_TTL_SECONDS,
-  DEFAULT_APPROVAL_PROMPT_TIMEOUT_SECONDS,
 } from './approval-policy.js'
 export {
   MCP_POLICY,

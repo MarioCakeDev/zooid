@@ -202,16 +202,22 @@ function maxTier(a: InternalResult, b: InternalResult): InternalResult {
   return RANK[b.tier] > RANK[a.tier] ? b : a
 }
 
+/**
+ * Destructive rules (L2 and the legacy `deny` rules such as `rm -rf /`) are the
+ * one-shot ask list: they return a destructive prompt. Everything else
+ * (read-only L0, mutations L1 and unclassified/unknown commands) is auto-allowed
+ * by default and only audited.
+ */
 function toPublic(result: InternalResult): Classification {
-  const denied = result.tier === 'deny'
-  const tier = denied ? 'L2' : (result.tier as 'L0' | 'L1' | 'L2' | 'unknown')
+  const ask = result.tier === 'L2' || result.tier === 'deny'
+  const tier = ask ? 'L2' : (result.tier as 'L0' | 'L1' | 'unknown')
   return {
     tier,
-    decision: denied ? 'deny' : tier === 'L0' ? 'auto-allow' : 'prompt',
+    decision: ask ? 'prompt' : 'auto-allow',
     rule: result.rule,
     reason: result.reason,
-    denied,
-    unclassified: tier === 'unknown',
+    denied: false,
+    unclassified: result.tier === 'unknown',
   }
 }
 
@@ -2098,7 +2104,7 @@ async function ensureParserRuntime(): Promise<void> {
 /**
  * Create a reusable tree-sitter-bash classifier. Parsing is synchronous after
  * this resolves; every parse error / missing node / unsupported node returns
- * an `unknown` classification (fail closed).
+ * an `unknown` classification (auto-allowed by default with audit).
  */
 export async function createShellClassifier(): Promise<ShellClassifier> {
   await ensureParserRuntime()

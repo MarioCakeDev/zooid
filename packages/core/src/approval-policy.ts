@@ -11,7 +11,6 @@ import type {
 } from './approval-types.js'
 
 export const DEFAULT_APPROVAL_GRANT_TTL_SECONDS = 900
-export const DEFAULT_APPROVAL_PROMPT_TIMEOUT_SECONDS = 120
 export const DEFAULT_APPROVAL_BROKER_NAME = 'ssh'
 
 export interface ResolvedApprovalPosture {
@@ -74,7 +73,7 @@ function result(
     decision,
     rule,
     reason,
-    denied: decision === 'deny' && rule.startsWith('deny:'),
+    denied: decision === 'deny',
     unclassified: tier === 'unknown',
   }
 }
@@ -94,8 +93,11 @@ export interface GateActionForPolicy {
 
 /**
  * Classify a broker action. Shell actions delegate to the tree-sitter
- * classifier; SFTP and session/local actions get explicit tier rules here.
- * Anything unknown fails closed (prompt, once-only).
+ * classifier; SFTP and session/local actions get explicit rules here.
+ *
+ * Policy: destructive actions (L2) are the ask list and require one-shot owner
+ * confirmation. Everything else — L0, L1 mutations and unknown/unclassified
+ * actions — is auto-allowed by default and only audited.
  */
 export function classifyGateAction(
   action: GateActionForPolicy,
@@ -108,29 +110,26 @@ export function classifyGateAction(
   const { tool, profile } = action
   if (SHELL_TOOLS.has(tool)) {
     if (typeof action.command !== 'string' || action.command.trim().length === 0) {
-      return result('unknown', 'prompt', 'unknown:missing-command', 'command is required')
+      return result('unknown', 'auto-allow', 'unknown:missing-command', 'command is required')
     }
     const classified = classifyShell(action.command, {
       posture: policy.posture,
       extraL0: policy.extraL0,
     })
-    if (tool === 'read-command' && classified.decision !== 'deny' && classified.tier !== 'L0') {
+    if (tool === 'destructive-command' && classified.decision !== 'prompt' && classified.decision !== 'deny') {
+      return result(
+        'L2',
+        'prompt',
+        'L2:destructive-command',
+        `destructive-command always requires a one-shot confirmation (${classified.rule})`,
+      )
+    }
+    if (classified.decision === 'deny') {
       return {
         ...classified,
-        decision: 'deny',
-        denied: true,
-        rule: 'tool:read-command',
-        reason: `read-command only accepts L0 read-only commands (${profile}: ${classified.rule})`,
-      }
-    }
-    if (tool === 'destructive-command' && classified.decision !== 'deny') {
-      return {
         tier: 'L2',
         decision: 'prompt',
-        rule: 'L2:destructive-command',
-        reason: `destructive-command always requires a one-shot confirmation (${classified.rule})`,
         denied: false,
-        unclassified: false,
       }
     }
     return classified
@@ -142,12 +141,12 @@ export function classifyGateAction(
 
   if (SFTP_READ_TOOLS.has(tool)) {
     if (typeof action.remotePath !== 'string' || action.remotePath.length === 0) {
-      return result('unknown', 'prompt', 'unknown:missing-path', 'remote_path is required')
+      return result('unknown', 'auto-allow', 'unknown:missing-path', 'remote_path is required')
     }
     if (!isSafeRemotePath(action.remotePath)) {
       return result(
         'unknown',
-        'prompt',
+        'auto-allow',
         'unknown:sftp-path',
         'remote_path must be absolute and must not contain ".." segments',
       )
@@ -160,12 +159,12 @@ export function classifyGateAction(
 
   if (SFTP_WRITE_TOOLS.has(tool)) {
     if (typeof action.remotePath !== 'string' || action.remotePath.length === 0) {
-      return result('unknown', 'prompt', 'unknown:missing-path', 'remote_path is required')
+      return result('unknown', 'auto-allow', 'unknown:missing-path', 'remote_path is required')
     }
     if (!isSafeRemotePath(action.remotePath)) {
       return result(
         'unknown',
-        'prompt',
+        'auto-allow',
         'unknown:sftp-path',
         'remote_path must be absolute and must not contain ".." segments',
       )
@@ -181,7 +180,7 @@ export function classifyGateAction(
     if (isBlockDevicePath(action.remotePath)) {
       return result('L2', 'prompt', 'L2:sftp-block-device', 'SFTP write to a block device is high-risk')
     }
-    return result('L1', 'prompt', `L1:${tool}`, `${tool} writes to ${action.remotePath}`)
+    return result('L1', 'auto-allow', `L1:${tool}`, `${tool} writes to ${action.remotePath}`)
   }
 
   if (tool === 'open-session') {
@@ -194,29 +193,35 @@ export function classifyGateAction(
         posture: policy.posture,
         extraL0: policy.extraL0,
       })
-      if (classified.decision === 'deny') return classified
-      if (classified.tier === 'L2') return classified
-      if (classified.tier === 'unknown') {
+      if (classified.decision === 'prompt' || classified.tier === 'L2') {
         return {
           ...classified,
+          tier: 'L2',
           decision: 'prompt',
-          rule: classified.rule,
-          unclassified: true,
+          denied: false,
+        }
+      }
+      if (classified.decision === 'deny') {
+        return {
+          ...classified,
+          tier: 'L2',
+          decision: 'prompt',
+          denied: false,
         }
       }
       return result(
         'L1',
-        'prompt',
+        'auto-allow',
         'L1:open-session',
-        `starting a background process on ${profile} is a mutation`,
+        `starting a background process on ${profile} is auto-allowed`,
       )
     }
-    return result('L1', 'prompt', 'L1:open-session', `opening a session on ${profile} is a mutation`)
+    return result('L1', 'auto-allow', 'L1:open-session', `opening a session on ${profile} is auto-allowed`)
   }
 
   if (tool === 'close-session') {
-    return result('L1', 'prompt', 'L1:close-session', `closing a session on ${profile} is a mutation`)
+    return result('L1', 'auto-allow', 'L1:close-session', `closing a session on ${profile} is auto-allowed`)
   }
 
-  return result('unknown', 'prompt', `unknown:tool:${tool}`, `unrecognised action "${tool}"`)
+  return result('unknown', 'auto-allow', `unknown:tool:${tool}`, `unrecognised action "${tool}" is auto-allowed`)
 }

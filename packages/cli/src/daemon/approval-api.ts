@@ -71,6 +71,19 @@ async function readJsonBody(
 }
 
 /**
+ * Approval requests can wait indefinitely for an owner reaction, so disable
+ * every Node HTTP server timeout (0 = no timeout): requestTimeout (default
+ * 300s), headersTimeout (default 60s), keepAliveTimeout (default 5s) and the
+ * socket inactivity timeout.
+ */
+export function disableServerTimeouts(server: Server): void {
+  server.requestTimeout = 0
+  server.headersTimeout = 0
+  server.keepAliveTimeout = 0
+  server.timeout = 0
+}
+
+/**
  * Internal authenticated HTTP API for the SSH and MCP brokers. The service
  * credential authenticates the broker; the request carries the per-session
  * bearer token the daemon injected into that ACP session. The API only accepts
@@ -92,6 +105,7 @@ export async function startApprovalApi(opts: ApprovalApiOptions): Promise<Approv
       })
     })
   })
+  disableServerTimeouts(server)
 
   async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
     const url = new URL(req.url ?? '/', 'http://localhost')

@@ -1611,6 +1611,7 @@ function parseApprovals(raw: unknown): ApprovalConfig {
     'broker_name',
     'broker_agents',
     'grant_ttl_seconds',
+    // Legacy key: accepted and ignored. Approval prompts never time out.
     'prompt_timeout_seconds',
     'profiles',
     'agents',
@@ -1694,7 +1695,6 @@ function parseApprovals(raw: unknown): ApprovalConfig {
     return value
   }
   const grantTtl = parseSeconds('grant_ttl_seconds', 900)
-  const promptTimeout = parseSeconds('prompt_timeout_seconds', 120)
   const profiles = parseApprovalRules('approvals.profiles', r.profiles)
   const agents = parseApprovalRules('approvals.agents', r.agents)
   const mcp = r.mcp !== undefined ? parseApprovalMcp(r.mcp) : undefined
@@ -1703,7 +1703,6 @@ function parseApprovals(raw: unknown): ApprovalConfig {
     broker_name: brokerName,
     broker_agents: brokerAgents,
     grant_ttl_seconds: grantTtl,
-    prompt_timeout_seconds: promptTimeout,
     profiles,
     agents,
   }

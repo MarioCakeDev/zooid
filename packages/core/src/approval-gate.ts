@@ -62,9 +62,11 @@ function actionSummary(action: {
 
 /**
  * Daemon-resident approval gate. It owns classification policy, session-token
- * bindings, the in-memory grant store and the audit trail. Matrix prompt
- * delivery is supplied through hooks by the Matrix transport; the broker only
- * sees the allow/deny answer. Every failure path denies.
+ * bindings, the in-memory grant store (legacy) and the audit trail. Default
+ * policy is allow-with-audit; only the explicit destructive ask list prompts
+ * the owner (one-shot 🔥, no timeout). Matrix prompt delivery is supplied
+ * through hooks by the Matrix transport; the broker only sees the allow/deny
+ * answer. Every failure path denies.
  */
 export class ApprovalGate {
   readonly config: ApprovalConfig
@@ -315,11 +317,10 @@ export class ApprovalGate {
     }
     const args = rawArgsInfo
     const classification = classifyMcpAction({ server, tool, arguments: args.value })
-    const promptExpiresAt = this.now() + this.config.prompt_timeout_seconds * 1000
-    const makePrompt = (tier: 'L1' | 'L2' | 'unknown'): ApprovalPromptRequest => ({
+    const makePrompt = (): ApprovalPromptRequest => ({
       id: this.uuid(),
       kind: 'mcp',
-      tier,
+      tier: 'L2',
       tool,
       brokerName: 'mcp',
       server,
@@ -330,8 +331,6 @@ export class ApprovalGate {
       action: `${server}.${tool}`,
       rule: classification.rule,
       reason: classification.reason,
-      grantTtlMs: this.config.grant_ttl_seconds * 1000,
-      expiresAt: promptExpiresAt,
     })
 
     const finalize = (
@@ -364,55 +363,26 @@ export class ApprovalGate {
         classification,
         request_id: requestId,
       }
-      const tier = classification.tier === 'unknown' ? 'unknown' : 'L2'
-      await this.safeHardDeny(makePrompt(tier), classification)
+      await this.safeHardDeny(makePrompt(), classification)
       return finalize(decision, 'hard-deny')
     }
 
-    if (classification.tier === 'L0') {
+    if (classification.decision === 'auto-allow') {
       return finalize(
         {
           decision: 'allow',
           code: 'ALLOWED',
           reason: classification.reason,
-          tier: 'L0',
+          tier: classification.tier,
           rule: classification.rule,
           classification,
           request_id: requestId,
         },
-        'l0',
+        'auto-allow',
       )
     }
 
-    if (classification.tier === 'L1') {
-      const grant = this.grants.find({
-        kind: 'mcp',
-        roomId: binding.roomId,
-        threadRoot: binding.threadRoot,
-        agentName: binding.agentName,
-        profile: server,
-        server,
-      })
-      if (grant) {
-        return finalize(
-          {
-            decision: 'allow',
-            code: 'ALLOWED',
-            reason: `${classification.reason} (active L1 grant ${grant.id})`,
-            tier: 'L1',
-            rule: classification.rule,
-            grant_id: grant.id,
-            grant_expires_at: new Date(grant.expiresAt).toISOString(),
-            classification,
-            request_id: requestId,
-          },
-          'grant',
-        )
-      }
-    }
-
-    const promptTier = classification.tier as 'L1' | 'L2' | 'unknown'
-    const prompt = makePrompt(promptTier)
+    const prompt = makePrompt()
     if (!this.hooks) {
       return finalize(
         {
@@ -426,21 +396,7 @@ export class ApprovalGate {
         'fail-closed',
       )
     }
-    const answer = await this.askPrompt(prompt, promptTier)
-    if (answer === 'timeout') {
-      await this.safeOutcome(prompt, 'timeout')
-      return finalize(
-        {
-          decision: 'deny',
-          code: 'APPROVAL_TIMEOUT',
-          reason: 'owner did not answer before the approval prompt timed out',
-          tier: classification.tier,
-          rule: classification.rule,
-          request_id: requestId,
-        },
-        'timeout',
-      )
-    }
+    const answer = await this.askPrompt(prompt)
     if (answer === 'deny' || answer === 'error') {
       await this.safeOutcome(prompt, 'deny')
       return finalize(
@@ -454,57 +410,6 @@ export class ApprovalGate {
           request_id: requestId,
         },
         answer === 'error' ? 'fail-closed' : 'prompt',
-      )
-    }
-    if (answer === 'grant') {
-      if (classification.tier !== 'L1') {
-        await this.safeOutcome(prompt, 'deny')
-        return finalize(
-          {
-            decision: 'deny',
-            code: 'INVALID_GRANT',
-            reason: 'a reusable grant is only valid for L1 mutations',
-            tier: classification.tier,
-            rule: classification.rule,
-            request_id: requestId,
-          },
-          'fail-closed',
-        )
-      }
-      const grant = this.grants.create({
-        id: this.uuid(),
-        kind: 'mcp',
-        roomId: binding.roomId,
-        threadRoot: binding.threadRoot,
-        agentName: binding.agentName,
-        profile: server,
-        server,
-        ttlMs: this.config.grant_ttl_seconds * 1000,
-        now: this.now(),
-      })
-      this.auditGrant('created', grant)
-      if (this.hooks.postGrantReceipt) {
-        try {
-          const receiptEventId = await this.hooks.postGrantReceipt(grant, 'mcp')
-          if (receiptEventId) this.grants.setReceiptEventId(grant.id, receiptEventId)
-        } catch (err) {
-          console.warn('[approval-gate] grant receipt post failed:', err)
-        }
-      }
-      return finalize(
-        {
-          decision: 'allow',
-          code: 'ALLOWED',
-          reason: `${classification.reason} (granted L1 for ${Math.max(0, Math.round((grant.expiresAt - this.now()) / 1000))}s)`,
-          tier: 'L1',
-          rule: classification.rule,
-          grant_id: grant.id,
-          grant_expires_at: new Date(grant.expiresAt).toISOString(),
-          classification,
-          request_id: requestId,
-        },
-        'prompt',
-        { grant_id: grant.id, grant_expires_at: new Date(grant.expiresAt).toISOString() },
       )
     }
     await this.safeOutcome(prompt, 'allow-once')
@@ -680,10 +585,9 @@ export class ApprovalGate {
       : classifyGateAction(action, policy, (command, opts) => this.classifyShell(command, opts))
     const summary = actionSummary(action)
     const brokerName = this.config.broker_name || 'ssh'
-    const promptExpiresAt = this.now() + this.config.prompt_timeout_seconds * 1000
-    const makePrompt = (tier: 'L1' | 'L2' | 'unknown'): ApprovalPromptRequest => ({
+    const makePrompt = (): ApprovalPromptRequest => ({
       id: this.uuid(),
-      tier,
+      tier: 'L2',
       tool,
       brokerName,
       profile,
@@ -694,8 +598,6 @@ export class ApprovalGate {
       action: summary,
       rule: classification.rule,
       reason: classification.reason,
-      grantTtlMs: this.config.grant_ttl_seconds * 1000,
-      expiresAt: promptExpiresAt,
     })
 
     const auditBase = {
@@ -738,7 +640,7 @@ export class ApprovalGate {
     // Commands over the Matrix prompt display cap are refused before any
     // prompt: the owner must never approve a command whose tail is hidden.
     if (commandTooLong) {
-      await this.safeHardDeny(makePrompt('unknown'), classification)
+      await this.safeHardDeny(makePrompt(), classification)
       return finalize(
         {
           decision: 'deny',
@@ -752,7 +654,7 @@ export class ApprovalGate {
       )
     }
 
-    // No-prompt policy denials (hard-deny list / read-command contract).
+    // Hard-deny only where approval is impossible (policy deny or protocol error).
     if (classification.decision === 'deny') {
       const decision: GateDecision = {
         decision: 'deny',
@@ -763,54 +665,28 @@ export class ApprovalGate {
         classification,
         request_id: requestId,
       }
-      const tier = classification.tier === 'unknown' ? 'unknown' : 'L2'
-      await this.safeHardDeny(makePrompt(tier), classification)
+      await this.safeHardDeny(makePrompt(), classification)
       return finalize(decision, 'hard-deny')
     }
 
-    // L0: auto-allow, audit only.
-    if (classification.tier === 'L0') {
+    // Default allow: L0, L1 mutations and unknown/unclassified actions are
+    // auto-allowed with an audit record; no Matrix prompt or grant is needed.
+    if (classification.decision === 'auto-allow') {
       return finalize(
         {
           decision: 'allow',
           code: 'ALLOWED',
           reason: classification.reason,
-          tier: 'L0',
+          tier: classification.tier,
           rule: classification.rule,
           classification,
         },
-        'l0',
+        'auto-allow',
       )
     }
 
-    // L1: an active grant for this (room, thread, agent, profile) auto-allows.
-    if (classification.tier === 'L1') {
-      const grant = this.grants.find({
-        roomId: binding.roomId,
-        threadRoot: binding.threadRoot,
-        agentName: binding.agentName,
-        profile,
-      })
-      if (grant) {
-        return finalize(
-          {
-            decision: 'allow',
-            code: 'ALLOWED',
-            reason: `${classification.reason} (active L1 grant ${grant.id})`,
-            tier: 'L1',
-            rule: classification.rule,
-            grant_id: grant.id,
-            grant_expires_at: new Date(grant.expiresAt).toISOString(),
-            classification,
-          },
-          'grant',
-        )
-      }
-    }
-
-    // L1 / L2 / unknown require an owner decision in the session thread.
-    const promptTier = classification.tier as 'L1' | 'L2' | 'unknown'
-    const prompt = makePrompt(promptTier)
+    // Destructive ask list: one-shot 🔥 prompt in the session thread.
+    const prompt = makePrompt()
     if (!this.hooks) {
       return finalize(
         {
@@ -823,20 +699,7 @@ export class ApprovalGate {
         'fail-closed',
       )
     }
-    const answer = await this.askPrompt(prompt, promptTier)
-    if (answer === 'timeout') {
-      await this.safeOutcome(prompt, 'timeout')
-      return finalize(
-        {
-          decision: 'deny',
-          code: 'APPROVAL_TIMEOUT',
-          reason: 'owner did not answer before the approval prompt timed out',
-          tier: classification.tier,
-          rule: classification.rule,
-        },
-        'timeout',
-      )
-    }
+    const answer = await this.askPrompt(prompt)
     if (answer === 'deny' || answer === 'error') {
       await this.safeOutcome(prompt, 'deny')
       return finalize(
@@ -850,56 +713,6 @@ export class ApprovalGate {
         answer === 'error' ? 'fail-closed' : 'prompt',
       )
     }
-    if (answer === 'grant') {
-      if (classification.tier !== 'L1') {
-        // A grant answer is only valid for L1. Anything else is a protocol
-        // error and fails closed.
-        await this.safeOutcome(prompt, 'deny')
-        return finalize(
-          {
-            decision: 'deny',
-            code: 'INVALID_GRANT',
-            reason: 'a reusable grant is only valid for L1 mutations',
-            tier: classification.tier,
-            rule: classification.rule,
-          },
-          'fail-closed',
-        )
-      }
-      const grant = this.grants.create({
-        id: this.uuid(),
-        roomId: binding.roomId,
-        threadRoot: binding.threadRoot,
-        agentName: binding.agentName,
-        profile,
-        ttlMs: this.config.grant_ttl_seconds * 1000,
-        now: this.now(),
-      })
-      this.auditGrant('created', grant)
-      if (this.hooks.postGrantReceipt) {
-        try {
-          const receiptEventId = await this.hooks.postGrantReceipt(grant, brokerName)
-          if (receiptEventId) this.grants.setReceiptEventId(grant.id, receiptEventId)
-        } catch (err) {
-          console.warn('[approval-gate] grant receipt post failed:', err)
-        }
-      }
-      return finalize(
-        {
-          decision: 'allow',
-          code: 'ALLOWED',
-          reason: `${classification.reason} (granted L1 for ${Math.max(0, Math.round((grant.expiresAt - this.now()) / 1000))}s)`,
-          tier: 'L1',
-          rule: classification.rule,
-          grant_id: grant.id,
-          grant_expires_at: new Date(grant.expiresAt).toISOString(),
-          classification,
-        },
-        'prompt',
-        { grant_id: grant.id, grant_expires_at: new Date(grant.expiresAt).toISOString() },
-      )
-    }
-    // allow-once
     await this.safeOutcome(prompt, 'allow-once')
     return finalize(
       {
@@ -914,44 +727,27 @@ export class ApprovalGate {
     )
   }
 
-  private async askPrompt(
-    prompt: ApprovalPromptRequest,
-    tier: 'L1' | 'L2' | 'unknown',
-  ): Promise<GatePromptAnswer | 'error'> {
+  /**
+   * Wait for the owner's decision indefinitely. There is deliberately no
+   * timeout: a pending prompt is resolved only by the owner, a protocol error
+   * or daemon shutdown/cancellation.
+   */
+  private async askPrompt(prompt: ApprovalPromptRequest): Promise<GatePromptAnswer | 'error'> {
     const hooks = this.hooks
     if (!hooks) return 'error'
-    let timer: ReturnType<typeof setTimeout> | undefined
-    const timeoutMs = Math.max(1, Math.round(this.config.prompt_timeout_seconds * 1000))
-    const promptPromise = Promise.resolve()
-      .then(() => hooks.prompt(prompt))
-      .catch((err) => {
-        console.warn('[approval-gate] prompt delivery failed:', err)
-        return 'error' as const
-      })
-    const timeoutPromise = new Promise<'timeout'>((resolve) => {
-      timer = setTimeout(() => resolve('timeout'), timeoutMs)
-      timer.unref?.()
-    })
     let answer: GatePromptAnswer | 'error'
     try {
-      answer = await Promise.race([promptPromise, timeoutPromise])
-    } catch {
+      answer = await hooks.prompt(prompt)
+    } catch (err) {
+      console.warn('[approval-gate] prompt delivery failed:', err)
       answer = 'error'
-    } finally {
-      if (timer) clearTimeout(timer)
     }
-    if (answer === 'timeout' || answer === 'error') {
+    if (answer !== 'allow-once' && answer !== 'deny') {
       try {
         hooks.cancelPrompt?.(prompt.id)
       } catch {
         // ignore cleanup failure
       }
-    }
-    if (answer === 'grant' && tier !== 'L1') {
-      // The prompter should never offer grant outside L1; still fail closed.
-      return 'error'
-    }
-    if (answer !== 'allow-once' && answer !== 'grant' && answer !== 'deny' && answer !== 'timeout' && answer !== 'error') {
       return 'error'
     }
     return answer
@@ -959,7 +755,7 @@ export class ApprovalGate {
 
   private async safeOutcome(
     prompt: ApprovalPromptRequest,
-    outcome: 'allow-once' | 'deny' | 'timeout',
+    outcome: 'allow-once' | 'deny',
   ): Promise<void> {
     try {
       await this.hooks?.postOutcome?.({ request: prompt, outcome })

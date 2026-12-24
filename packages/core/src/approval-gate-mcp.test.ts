@@ -9,7 +9,6 @@ import {
 import type {
   ApprovalConfig,
   ApprovalGateHooks,
-  ApprovalGrant,
   ApprovalPromptRequest,
   Classification,
   GatePromptAnswer,
@@ -34,9 +33,17 @@ const SHELL_L0: Classification = {
 }
 const SHELL_L1: Classification = {
   tier: 'L1',
-  decision: 'prompt',
+  decision: 'auto-allow',
   rule: 'L1:systemctl-restart',
   reason: 'systemctl restart mutates',
+  denied: false,
+  unclassified: false,
+}
+const SHELL_L2: Classification = {
+  tier: 'L2',
+  decision: 'prompt',
+  rule: 'L2:rm',
+  reason: 'rm removes files',
   denied: false,
   unclassified: false,
 }
@@ -47,7 +54,6 @@ function baseConfig(overrides: Partial<ApprovalConfig> = {}): ApprovalConfig {
     broker_name: 'ssh',
     broker_agents: [],
     grant_ttl_seconds: 900,
-    prompt_timeout_seconds: 10,
     profiles: {},
     agents: {},
     mcp: {
@@ -100,10 +106,6 @@ function makeGate(opts: {
     cred,
     issue,
     audit,
-    setNow: (value: number) => {
-      now = value
-    },
-    now: () => now,
   }
 }
 
@@ -119,8 +121,8 @@ function mcpReq(cred: string, extra: Record<string, unknown> = {}) {
   }
 }
 
-describe('ApprovalGate — MCP L0 and audit', () => {
-  it('auto-allows allowlisted read-only MCP tools with audit fields and no prompt', async () => {
+describe('ApprovalGate — MCP default allow and audit', () => {
+  it('auto-allows L0 read-only MCP tools with audit fields and no prompt', async () => {
     const prompts: ApprovalPromptRequest[] = []
     const { gate, cred, audit } = makeGate({
       hooks: { prompt: async (r) => { prompts.push(r); return 'deny' } },
@@ -146,7 +148,7 @@ describe('ApprovalGate — MCP L0 and audit', () => {
         tool: 'list_applications',
         decision: 'allow',
         code: 'ALLOWED',
-        source: 'l0',
+        source: 'auto-allow',
         tier: 'L0',
         rule: 'L0:mcp:coolify.list_applications',
         agent: 'infra',
@@ -157,6 +159,66 @@ describe('ApprovalGate — MCP L0 and audit', () => {
     ])
     expect(audit[0]!.args).toContain('"a": {')
     expect(JSON.stringify(audit)).not.toContain(cred)
+  })
+
+  it('auto-allows L1 mutations and unknown MCP tools/actions with audit, no prompt and no grant', async () => {
+    const prompts: ApprovalPromptRequest[] = []
+    const { gate, cred, audit } = makeGate({
+      hooks: { prompt: async (r) => { prompts.push(r); return 'deny' } },
+    })
+    const l1 = await gate.authorize(
+      mcpReq(cred, { tool: 'application', arguments: { action: 'update', uuid: 'x' } }),
+    )
+    expect(l1).toMatchObject({
+      decision: 'allow',
+      code: 'ALLOWED',
+      tier: 'L1',
+      rule: 'L1:mcp:coolify.application.update',
+    })
+    const unknownTool = await gate.authorize(
+      mcpReq(cred, { tool: 'mystery_tool', arguments: { x: 1 } }),
+    )
+    expect(unknownTool).toMatchObject({
+      decision: 'allow',
+      tier: 'unknown',
+      rule: 'unknown:mcp:tool:coolify.mystery_tool',
+    })
+    const unknownAction = await gate.authorize(
+      mcpReq(cred, { tool: 'application', arguments: { action: 'mystery' } }),
+    )
+    expect(unknownAction).toMatchObject({
+      decision: 'allow',
+      tier: 'unknown',
+      rule: 'unknown:mcp:action:coolify.application.mystery',
+    })
+    const repeat = await gate.authorize(
+      mcpReq(cred, { tool: 'application', arguments: { action: 'update', uuid: 'y' } }),
+    )
+    expect(repeat).toMatchObject({ decision: 'allow', tier: 'L1' })
+    expect(repeat.grant_id).toBeUndefined()
+    expect(prompts).toHaveLength(0)
+    expect(gate.grants.list()).toEqual([])
+    expect(audit.filter((r) => r.source === 'auto-allow')).toHaveLength(4)
+  })
+
+  it('auto-allows MCP L1 calls without a prompt transport', async () => {
+    const audit: Array<Record<string, unknown>> = []
+    const gate = new ApprovalGate({
+      config: baseConfig(),
+      classifyShell: () => SHELL_L1,
+      audit: (r) => audit.push(r as unknown as Record<string, unknown>),
+    })
+    const cred = gate.issueSessionToken({
+      agentName: 'infra',
+      roomId: ROOM,
+      threadRoot: THREAD,
+      sessionKey: '$s',
+    })
+    const res = await gate.authorize(
+      mcpReq(cred, { tool: 'application', arguments: { action: 'update', uuid: 'x' } }),
+    )
+    expect(res).toMatchObject({ decision: 'allow', tier: 'L1' })
+    expect(audit).toMatchObject([{ decision: 'allow', source: 'auto-allow' }])
   })
 
   it('bounds audit args with an explicit truncation marker while keeping the full SHA-256', async () => {
@@ -176,8 +238,8 @@ describe('ApprovalGate — MCP L0 and audit', () => {
   })
 })
 
-describe('ApprovalGate — MCP L1 prompts, grants, TTL, scope and revocation', () => {
-  it('prompts a reversible MCP mutation and allows once with full prompt fields', async () => {
+describe('ApprovalGate — MCP destructive ask list', () => {
+  it('asks one-shot 🔥 for destructive L2 actions and allows once after owner approval', async () => {
     const prompts: ApprovalPromptRequest[] = []
     const outcomes: string[] = []
     const { gate, cred, audit } = makeGate({
@@ -186,29 +248,29 @@ describe('ApprovalGate — MCP L1 prompts, grants, TTL, scope and revocation', (
         postOutcome: async (o) => { outcomes.push(o.outcome) },
       },
     })
-    const args = { action: 'update', uuid: 'app-1' }
+    const args = { action: 'delete', uuid: 'app-1' }
     const res = await gate.authorize(
       mcpReq(cred, { server: 'coolify', tool: 'application', arguments: args }),
     )
     expect(res).toMatchObject({
       decision: 'allow',
       code: 'ALLOWED',
-      tier: 'L1',
-      rule: 'L1:mcp:coolify.application.update',
+      tier: 'L2',
+      rule: 'L2:mcp:coolify.application.delete',
     })
     expect(res.grant_id).toBeUndefined()
     expect(prompts).toHaveLength(1)
     expect(prompts[0]).toMatchObject({
       kind: 'mcp',
-      tier: 'L1',
+      tier: 'L2',
       server: 'coolify',
       tool: 'application',
-      arguments: { action: 'update', uuid: 'app-1' },
+      arguments: { action: 'delete', uuid: 'app-1' },
       agentName: 'infra',
       roomId: ROOM,
       threadRoot: THREAD,
-      grantTtlMs: 900_000,
     })
+    expect(prompts[0]).not.toHaveProperty('expiresAt')
     expect(outcomes).toEqual(['allow-once'])
     expect(audit.at(-1)).toMatchObject({
       kind: 'mcp',
@@ -216,272 +278,149 @@ describe('ApprovalGate — MCP L1 prompts, grants, TTL, scope and revocation', (
       tool: 'application',
       decision: 'allow',
       source: 'prompt',
-      tier: 'L1',
+      tier: 'L2',
     })
-  })
-
-  it('creates a grant on 🔁 scoped to (room, thread, agent, server), isolated from SSH and other servers', async () => {
-    let promptCalls = 0
-    const receipts: ApprovalGrant[] = []
-    const { gate, cred, issue, audit, setNow } = makeGate({
-      hooks: {
-        prompt: async () => { promptCalls++; return 'grant' },
-        postGrantReceipt: async (grant) => {
-          receipts.push(grant)
-          return `$receipt-${receipts.length}`
-        },
-        postGrantRevoked: async () => {},
-      },
-      config: { classifyShell: (() => SHELL_L1) as never },
-    })
-    // Rebuild with shell classifier returning L1 for SSH test below.
-    const shellGate = new ApprovalGate({
-      config: baseConfig(),
-      classifyShell: () => SHELL_L1,
-      now: () => 1_000,
-      randomUUID: () => 'shell-id',
-      randomToken: () => 'sess-shell-cred',
-      audit: () => {},
-    })
-    shellGate.attachHooks({ prompt: async () => 'grant', postGrantReceipt: async () => '$ssh-receipt' })
-    const shellCred = shellGate.issueSessionToken({
-      agentName: 'infra',
-      roomId: ROOM,
-      threadRoot: THREAD,
-      sessionKey: '$shell',
-    })
-    const sshGrant = await shellGate.authorize({
-      session_token: shellCred,
-      tool: 'run-command',
-      profile: 'coolify',
-      command: 'systemctl restart x',
-    })
-    expect(sshGrant).toMatchObject({ decision: 'allow', tier: 'L1', grant_id: 'shell-id' })
-    expect(shellGate.grants.list()[0]).toMatchObject({ kind: 'ssh', profile: 'coolify' })
-
-    const first = await gate.authorize(
-      mcpReq(cred, { server: 'coolify', tool: 'application', arguments: { action: 'update' } }),
-    )
-    expect(first).toMatchObject({
-      decision: 'allow',
-      tier: 'L1',
-      grant_expires_at: '1970-01-01T00:15:01.000Z',
-    })
-    expect(first.grant_id).toBeTruthy()
-    expect(receipts).toHaveLength(1)
-    expect(receipts[0]).toMatchObject({ kind: 'mcp', server: 'coolify', profile: 'coolify' })
-    expect(gate.grants.getById(first.grant_id!)?.receiptEventId).toBe('$receipt-1')
-    expect(audit.filter((r) => r.event === 'approval.grant')).toMatchObject([
-      { action: 'created', kind: 'mcp', server: 'coolify', grant_id: first.grant_id },
-    ])
-
-    // Same server L1 reuses grant with no prompt.
-    const second = await gate.authorize(
-      mcpReq(cred, { server: 'coolify', tool: 'deploy', arguments: { tag_or_uuid: 'a' } }),
-    )
-    expect(second).toMatchObject({ decision: 'allow', tier: 'L1', grant_id: first.grant_id })
-    expect(promptCalls).toBe(1)
-
-    // Different MCP server still prompts.
-    await gate.authorize(
-      mcpReq(cred, { server: 'ha', tool: 'intent__HassTurnOn', arguments: { name: 'light' } }),
-    )
-    expect(promptCalls).toBe(2)
-
-    // Different thread, agent, or room still prompts.
-    const otherThreadCred = issue({ agentName: 'infra', threadRoot: '$other' })
-    await gate.authorize(mcpReq(otherThreadCred, { tool: 'deploy' }))
-    expect(promptCalls).toBe(3)
-    const devCred = issue({ agentName: 'dev', server: 'github' })
-    // dev is only allowed github, so use github L1.
-    await gate.authorize(
-      mcpReq(devCred, { server: 'github', tool: 'create_branch', arguments: { branch: 'x' } }),
-    )
-    expect(promptCalls).toBe(4)
-    const otherRoomCred = issue({ agentName: 'infra', roomId: '!other:room' })
-    await gate.authorize(mcpReq(otherRoomCred, { tool: 'deploy' }))
-    expect(promptCalls).toBe(5)
-
-    // L2 and unknown on the granted server never use the grant.
-    const l2 = await gate.authorize(
-      mcpReq(cred, {
-        server: 'coolify',
-        tool: 'application',
-        arguments: { action: 'delete', uuid: 'x' },
-      }),
-    )
-    expect(l2.tier).toBe('L2')
-    expect(l2.grant_id).toBeUndefined()
-    expect(promptCalls).toBe(6)
-    const unknown = await gate.authorize(
-      mcpReq(cred, { server: 'coolify', tool: 'mystery', arguments: {} }),
-    )
-    expect(unknown.tier).toBe('unknown')
-    expect(unknown.grant_id).toBeUndefined()
-    expect(promptCalls).toBe(7)
-
-    // TTL expiry: after 15 min the next L1 prompts again.
-    setNow(901_000 + 1)
-    await gate.authorize(mcpReq(cred, { tool: 'deploy' }))
-    expect(promptCalls).toBe(8)
-
-    // Revoke by receipt only for the owner.
-    await gate.revokeGrantByReceipt('$receipt-1', '@agent.dev:mariocake.de')
-    const live = gate.grants.list()[0]
-    expect(live).toBeTruthy()
-  })
-
-  it('revokes MCP grants by receipt and thread and audits the revocation', async () => {
-    const revoked: string[] = []
-    const { gate, cred, audit } = makeGate({
-      hooks: {
-        prompt: async () => 'grant',
-        postGrantReceipt: async () => '$mcp-receipt',
-        postGrantRevoked: async (grant) => { revoked.push(grant.id) },
-      },
-    })
-    const res = await gate.authorize(
-      mcpReq(cred, { tool: 'application', arguments: { action: 'update' } }),
-    )
-    expect(await gate.revokeGrantByReceipt('$mcp-receipt', '@agent.dev:mariocake.de')).toBe(false)
-    expect(await gate.revokeGrantByReceipt('$mcp-receipt', OWNER)).toBe(true)
-    expect(revoked).toEqual([res.grant_id])
     expect(gate.grants.list()).toEqual([])
-    expect(audit.filter((r) => r.event === 'approval.grant' && r.action === 'revoked')).toMatchObject([
-      { grant_id: res.grant_id, kind: 'mcp', server: 'coolify' },
-    ])
-
-    const second = await gate.authorize(
-      mcpReq(cred, { tool: 'application', arguments: { action: 'update' } }),
-    )
-    expect(second.grant_id).toBeTruthy()
-    const threadRevoked = await gate.revokeGrantsInThread(ROOM, THREAD, OWNER)
-    expect(threadRevoked.map((g) => g.id)).toEqual([second.grant_id])
   })
 
-  it('expires/replaces grants per scope and keeps one active per server scope', async () => {
-    const { gate, cred, setNow } = makeGate({
-      hooks: { prompt: async () => 'grant', postGrantReceipt: async () => '$r' },
-    })
-    const first = await gate.authorize(mcpReq(cred, { tool: 'deploy' }))
-    expect(first.grant_id).toBeTruthy()
-    setNow(901_000)
-    // Expired -> prompts again and creates a replacement.
-    const second = await gate.authorize(mcpReq(cred, { tool: 'deploy' }))
-    expect(second.grant_id).toBeTruthy()
-    expect(second.grant_id).not.toBe(first.grant_id)
-    expect(gate.grants.list()).toHaveLength(1)
-  })
-})
-
-describe('ApprovalGate — MCP deny, L2, unknown, allowlist, validation, malformed arguments', () => {
-  it('denies an L1 mutation after owner deny and posts outcome', async () => {
-    const outcomes: string[] = []
-    const { gate, cred, audit } = makeGate({
-      hooks: {
-        prompt: async () => 'deny',
-        postOutcome: async (o) => { outcomes.push(o.outcome) },
-      },
-    })
-    const res = await gate.authorize(
-      mcpReq(cred, { tool: 'application', arguments: { action: 'update' } }),
-    )
-    expect(res).toMatchObject({ decision: 'deny', code: 'APPROVAL_DENIED', tier: 'L1' })
-    expect(outcomes).toEqual(['deny'])
-    expect(audit.at(-1)).toMatchObject({ decision: 'deny', source: 'prompt', kind: 'mcp' })
-  })
-
-  it('times out MCP prompts fail-closed', async () => {
-    const { gate, cred, audit } = makeGate({
-      config: { prompt_timeout_seconds: 0.01 },
-      hooks: {
-        prompt: () => new Promise<GatePromptAnswer>(() => {}),
-      },
-    })
-    const res = await gate.authorize(
-      mcpReq(cred, { tool: 'application', arguments: { action: 'update' } }),
-    )
-    expect(res).toMatchObject({ decision: 'deny', code: 'APPROVAL_TIMEOUT', tier: 'L1' })
-    expect(audit.at(-1)).toMatchObject({ decision: 'deny', source: 'timeout' })
-  })
-
-  it('L2 requires one-shot confirmation and never accepts a grant answer', async () => {
+  it('asks for Coolify API disable instead of hard-denying, and supports deny/failure', async () => {
     const prompts: ApprovalPromptRequest[] = []
-    let answer: GatePromptAnswer = 'grant'
-    const { gate, cred, issue } = makeGate({
+    let answer: GatePromptAnswer = 'allow-once'
+    const { gate, cred, audit } = makeGate({
       hooks: {
         prompt: async (r) => { prompts.push(r); return answer },
       },
     })
-    // Active L1 grant does not cover L2.
-    await gate.authorize(
-      mcpReq(cred, { tool: 'application', arguments: { action: 'update' } }),
-    )
-    expect(gate.grants.list()).toHaveLength(1)
-    answer = 'allow-once'
-    const res = await gate.authorize(
-      mcpReq(cred, {
-        tool: 'application',
-        arguments: { action: 'delete', uuid: 'x' },
-      }),
-    )
-    expect(res).toMatchObject({ decision: 'allow', tier: 'L2' })
-    expect(res.grant_id).toBeUndefined()
-    expect(prompts.at(-1)).toMatchObject({ kind: 'mcp', tier: 'L2', tool: 'application' })
-    answer = 'grant'
-    const denied = await gate.authorize(
-      mcpReq(cred, {
-        tool: 'application',
-        arguments: { action: 'delete', uuid: 'y' },
-      }),
-    )
-    expect(denied.decision).toBe('deny')
-    expect(gate.grants.list()).toHaveLength(1)
-    void issue
-  })
-
-  it('hard-denies the policy deny list without prompting and posts hard-deny statement', async () => {
-    let promptCalls = 0
-    const hardDeny: Array<{ request: ApprovalPromptRequest; classification: Classification }> = []
-    const { gate, cred, audit } = makeGate({
-      hooks: {
-        prompt: async () => { promptCalls++; return 'allow-once' },
-        postHardDeny: async (request, classification) => {
-          hardDeny.push({ request, classification })
-        },
-      },
-    })
-    const res = await gate.authorize(
+    const allowed = await gate.authorize(
       mcpReq(cred, { server: 'coolify', tool: 'system', arguments: { action: 'disable_api' } }),
     )
-    expect(res).toMatchObject({
-      decision: 'deny',
-      code: 'POLICY_DENIED',
+    expect(allowed).toMatchObject({
+      decision: 'allow',
       tier: 'L2',
-      rule: 'deny:mcp:coolify.system.disable_api',
+      rule: 'L2:mcp:coolify.system.disable_api',
     })
-    expect(promptCalls).toBe(0)
-    expect(hardDeny).toHaveLength(1)
-    expect(hardDeny[0]!.request).toMatchObject({
-      kind: 'mcp',
-      server: 'coolify',
-      tool: 'system',
-      arguments: { action: 'disable_api' },
+    expect(prompts).toHaveLength(1)
+
+    answer = 'deny'
+    const denied = await gate.authorize(
+      mcpReq(cred, { server: 'coolify', tool: 'system', arguments: { action: 'disable_api' } }),
+    )
+    expect(denied).toMatchObject({ decision: 'deny', code: 'APPROVAL_DENIED', tier: 'L2' })
+    expect(audit.at(-1)).toMatchObject({ decision: 'deny', source: 'prompt', kind: 'mcp' })
+
+    const failing = makeGate({
+      hooks: { prompt: async () => { throw new Error('matrix down') } },
     })
-    expect(audit.at(-1)).toMatchObject({ decision: 'deny', source: 'hard-deny', kind: 'mcp' })
+    expect(
+      await failing.gate.authorize(
+        mcpReq(failing.cred, {
+          server: 'coolify',
+          tool: 'application',
+          arguments: { action: 'delete' },
+        }),
+      ),
+    ).toMatchObject({ decision: 'deny', code: 'APPROVAL_DENIED' })
+    expect(failing.audit.at(-1)).toMatchObject({ source: 'fail-closed' })
+
+    const invalid = makeGate({
+      hooks: { prompt: async () => 'grant' as unknown as GatePromptAnswer },
+    })
+    expect(
+      await invalid.gate.authorize(
+        mcpReq(invalid.cred, {
+          server: 'coolify',
+          tool: 'application',
+          arguments: { action: 'delete' },
+        }),
+      ),
+    ).toMatchObject({ decision: 'deny', code: 'APPROVAL_DENIED' })
+    expect(invalid.gate.grants.list()).toEqual([])
   })
 
-  it('unknown MCP tool prompts as unclassified and never grants', async () => {
+  it('asks for sensitive-argument guards such as reveal=true', async () => {
     const prompts: ApprovalPromptRequest[] = []
     const { gate, cred } = makeGate({
       hooks: { prompt: async (r) => { prompts.push(r); return 'allow-once' } },
     })
-    const res = await gate.authorize(mcpReq(cred, { tool: 'mystery_tool', arguments: { x: 1 } }))
-    expect(res).toMatchObject({ decision: 'allow', tier: 'unknown', rule: 'unknown:mcp:tool:coolify.mystery_tool' })
-    expect(prompts[0]).toMatchObject({ kind: 'mcp', tier: 'unknown', server: 'coolify', tool: 'mystery_tool' })
-    expect(res.grant_id).toBeUndefined()
+    const unsafe = await gate.authorize(
+      mcpReq(cred, {
+        server: 'coolify',
+        tool: 'get_application',
+        arguments: { uuid: 'x', reveal: true },
+      }),
+    )
+    expect(unsafe).toMatchObject({
+      decision: 'allow',
+      tier: 'L2',
+      rule: 'L2:mcp:sensitive:coolify.get_application.reveal',
+    })
+    expect(prompts).toHaveLength(1)
+    const safe = await gate.authorize(
+      mcpReq(cred, {
+        server: 'coolify',
+        tool: 'get_application',
+        arguments: { uuid: 'x', reveal: false },
+      }),
+    )
+    expect(safe).toMatchObject({ decision: 'allow', tier: 'L0' })
+    expect(prompts).toHaveLength(1)
   })
 
+  it('waits indefinitely for the owner on destructive MCP calls (no timeout fires)', async () => {
+    let resolvePrompt!: (answer: GatePromptAnswer) => void
+    let promptCalls = 0
+    const { gate, cred } = makeGate({
+      hooks: {
+        prompt: () => {
+          promptCalls++
+          return new Promise<GatePromptAnswer>((resolve) => {
+            resolvePrompt = resolve
+          })
+        },
+      },
+    })
+    let settled = false
+    const pending = gate
+      .authorize(
+        mcpReq(cred, {
+          server: 'coolify',
+          tool: 'application',
+          arguments: { action: 'delete' },
+        }),
+      )
+      .then((res) => {
+        settled = true
+        return res
+      })
+    await new Promise((r) => setTimeout(r, 50))
+    expect(promptCalls).toBe(1)
+    expect(settled).toBe(false)
+    resolvePrompt('allow-once')
+    expect(await pending).toMatchObject({ decision: 'allow', tier: 'L2' })
+  })
+
+  it('fails closed when no prompt hooks are attached for a destructive MCP call', async () => {
+    const audit: Array<Record<string, unknown>> = []
+    const gate = new ApprovalGate({
+      config: baseConfig(),
+      classifyShell: () => SHELL_L0,
+      audit: (r) => audit.push(r as unknown as Record<string, unknown>),
+    })
+    const cred = gate.issueSessionToken({
+      agentName: 'infra',
+      roomId: ROOM,
+      threadRoot: THREAD,
+      sessionKey: '$s',
+    })
+    const res = await gate.authorize(
+      mcpReq(cred, { tool: 'application', arguments: { action: 'delete' } }),
+    )
+    expect(res).toMatchObject({ decision: 'deny', code: 'GATE_UNAVAILABLE' })
+    expect(audit.at(-1)).toMatchObject({ source: 'fail-closed', kind: 'mcp' })
+  })
+})
+
+describe('ApprovalGate — MCP allowlist, validation, malformed arguments and scoping', () => {
   it('enforces the per-agent MCP server allowlist and session token binding', async () => {
     let promptCalls = 0
     const { gate, cred, issue, audit } = makeGate({
@@ -624,34 +563,36 @@ describe('ApprovalGate — MCP deny, L2, unknown, allowlist, validation, malform
     expect(gate.validateSession(sessionInput(mcpOnlyCred, 'coolify'))).toMatchObject({ ok: true })
   })
 
-  it('fails closed when no prompt hooks are attached', async () => {
-    const config = baseConfig()
-    const audit: Array<Record<string, unknown>> = []
-    const gate = new ApprovalGate({
-      config,
-      classifyShell: () => SHELL_L0,
-      audit: (r) => audit.push(r as unknown as Record<string, unknown>),
+  it('auto-allows non-destructive shell actions through SSH without prompting', async () => {
+    const prompts: ApprovalPromptRequest[] = []
+    const { gate, cred, audit } = makeGate({
+      hooks: { prompt: async (r) => { prompts.push(r); return 'allow-once' } },
     })
-    const cred = gate.issueSessionToken({
-      agentName: 'infra',
-      roomId: ROOM,
-      threadRoot: THREAD,
-      sessionKey: '$s',
+    const res = await gate.authorize({
+      session_token: cred,
+      tool: 'run-command',
+      profile: 'coolify',
+      command: 'systemctl restart nginx',
     })
-    const res = await gate.authorize(
-      mcpReq(cred, { tool: 'application', arguments: { action: 'update' } }),
-    )
-    expect(res).toMatchObject({ decision: 'deny', code: 'GATE_UNAVAILABLE' })
-    expect(audit.at(-1)).toMatchObject({ source: 'fail-closed', kind: 'mcp' })
+    expect(res).toMatchObject({ decision: 'allow', tier: 'L1' })
+    expect(prompts).toHaveLength(0)
+    expect(audit.at(-1)).toMatchObject({ decision: 'allow', source: 'auto-allow', tier: 'L1' })
   })
 
-  it('denies when the prompt transport throws', async () => {
-    const { gate, cred } = makeGate({
-      hooks: { prompt: async () => { throw new Error('matrix down') } },
+  it('asks one-shot 🔥 for destructive shell actions through SSH', async () => {
+    const prompts: ApprovalPromptRequest[] = []
+    const { gate, cred, audit } = makeGate({
+      classifyShell: () => SHELL_L2,
+      hooks: { prompt: async (r) => { prompts.push(r); return 'allow-once' } },
     })
-    const res = await gate.authorize(
-      mcpReq(cred, { tool: 'application', arguments: { action: 'update' } }),
-    )
-    expect(res).toMatchObject({ decision: 'deny', code: 'APPROVAL_DENIED' })
+    const res = await gate.authorize({
+      session_token: cred,
+      tool: 'run-command',
+      profile: 'coolify',
+      command: 'rm -rf /tmp/x',
+    })
+    expect(res).toMatchObject({ decision: 'allow', tier: 'L2', rule: 'L2:rm' })
+    expect(prompts).toHaveLength(1)
+    expect(audit.at(-1)).toMatchObject({ decision: 'allow', source: 'prompt', tier: 'L2' })
   })
 })

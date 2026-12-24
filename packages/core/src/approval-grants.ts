@@ -234,7 +234,6 @@ export function resolveApprovalConfig(input: Partial<ApprovalConfig> | undefined
     broker_name: input?.broker_name ?? 'ssh',
     broker_agents: input?.broker_agents ?? [],
     grant_ttl_seconds: input?.grant_ttl_seconds ?? 900,
-    prompt_timeout_seconds: input?.prompt_timeout_seconds ?? 120,
     profiles: input?.profiles ?? {},
     agents: input?.agents ?? {},
     ...(input?.mcp !== undefined
