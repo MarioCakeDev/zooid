@@ -68,7 +68,7 @@ function capAction(value: string): string {
 
 function expiryLabel(epochMs: number): string {
   const iso = new Date(epochMs).toISOString()
-  return `${iso.slice(0, 10)} ${iso.slice(11, 16)} UTC`
+  return `${iso.slice(11, 16)} UTC`
 }
 
 function grantMinutes(grant: ApprovalGrant): number {
@@ -76,7 +76,7 @@ function grantMinutes(grant: ApprovalGrant): number {
 }
 
 function grantUntil(grant: ApprovalGrant): string {
-  return new Date(grant.expiresAt).toISOString().replace(/\.\d{3}Z$/, 'Z')
+  return expiryLabel(grant.expiresAt)
 }
 
 function isMcp(request: ApprovalPromptRequest): boolean {

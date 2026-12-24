@@ -212,6 +212,9 @@ describe('approval-gate prompt formatting', () => {
     expect(body).toContain('👍 allow once')
     expect(body).toContain('🔁 allow L1 mutations on coolify for 15 min (this thread)')
     expect(body).toContain('👎 deny')
+    expect(body).toContain('Request expires 18:42 UTC.')
+    expect(body).not.toContain('2026-12-23')
+    expect(body).not.toContain('18:42:00')
     expect(formattedBody).toContain('<pre><code>systemctl restart grafana</code></pre>')
   })
 
@@ -265,10 +268,14 @@ describe('approval-gate prompt formatting', () => {
       createdAt: now,
       expiresAt: now + 900_000,
     }
-    expect(grantReceiptText(grant)).toContain('Granted: L1 mutations on coolify')
-    expect(grantReceiptText(grant)).toContain('React 🛑')
-    expect(grantReceiptText(grant)).toContain('reply `revoke`')
-    expect(grantReceiptText(grant)).toContain('abcdef12')
+    const receipt = grantReceiptText(grant)
+    expect(receipt).toContain('Granted: L1 mutations on coolify')
+    expect(receipt).toContain('(until 00:31 UTC).')
+    expect(receipt).not.toContain('1970-01-01')
+    expect(receipt).not.toContain('T00:31')
+    expect(receipt).toContain('React 🛑')
+    expect(receipt).toContain('reply `revoke`')
+    expect(receipt).toContain('abcdef12')
     expect(
       hardDenyText(base, {
         tier: 'L2',
@@ -484,6 +491,9 @@ describe('MCP approval-gate prompt/outcome rendering', () => {
     expect(body).toContain('👍 allow once')
     expect(body).toContain('🔁 allow L1 MCP tools on coolify for 15 min (this thread)')
     expect(body).toContain('👎 deny')
+    expect(body).toContain('Request expires 18:42 UTC.')
+    expect(body).not.toContain('2026-12-23')
+    expect(body).not.toContain('18:42:00')
     expect(formattedBody).toContain('&quot;action&quot;: &quot;update&quot;')
     expect(formattedBody).not.toContain('<script>')
   })
@@ -547,6 +557,9 @@ describe('MCP approval-gate prompt/outcome rendering', () => {
     }
     const receipt = grantReceiptText(mcpGrant)
     expect(receipt).toContain('Granted: L1 MCP tools on coolify')
+    expect(receipt).toContain('(until 00:31 UTC).')
+    expect(receipt).not.toContain('1970-01-01')
+    expect(receipt).not.toContain('T00:31')
     expect(receipt).toContain('React 🛑')
     expect(receipt).toContain('reply `revoke`')
     expect(grantRevokedText(mcpGrant)).toContain('Revoked: L1 MCP tools on coolify')
