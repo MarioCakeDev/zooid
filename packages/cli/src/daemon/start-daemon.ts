@@ -147,6 +147,7 @@ export async function startDaemon(opts: StartDaemonOpts = {}): Promise<DaemonHan
 
   let approvalGate: ApprovalGate | undefined
   let sshBroker: { url: string; name?: string } | undefined
+  let mcpBroker: { url: string } | undefined
   if (config.approvals && matrix) {
     const fallbackOwners = matrix.transport.admins ?? []
     const owners =
@@ -175,6 +176,28 @@ export async function startDaemon(opts: StartDaemonOpts = {}): Promise<DaemonHan
       }
       sshBroker = { url: brokerUrl, name: config.approvals.broker_name }
     }
+    const mcpConfig = config.approvals.mcp
+    if (mcpConfig) {
+      const mcpBrokerUrl =
+        process.env.MCP_BROKER_URL?.trim() || mcpConfig.broker_url?.trim()
+      const hasMcpAgents = Object.keys(mcpConfig.agents).length > 0
+      if (mcpBrokerUrl) {
+        let parsed: URL
+        try {
+          parsed = new URL(mcpBrokerUrl)
+        } catch {
+          throw new Error(`MCP broker URL is not valid: ${JSON.stringify(mcpBrokerUrl)}`)
+        }
+        if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+          throw new Error('MCP broker URL must use http:// or https://')
+        }
+        mcpBroker = { url: mcpBrokerUrl }
+      } else if (hasMcpAgents) {
+        throw new Error(
+          'approvals.mcp: broker_url is required (or set MCP_BROKER_URL) when mcp.agents is configured',
+        )
+      }
+    }
   }
 
   const runDir = opts.agentsDir
@@ -202,6 +225,7 @@ export async function startDaemon(opts: StartDaemonOpts = {}): Promise<DaemonHan
     daemonHome: process.env.HOME,
     approvalGate,
     sshBroker,
+    mcpBroker,
   })
   const agentNames = Object.keys(config.agents)
 

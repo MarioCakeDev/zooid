@@ -155,16 +155,18 @@ export interface AcpClientOptions {
     sessionKey?: string,
   ) => Promise<AcpMcpServerSpec>
   /**
-   * Optional per-session remote MCP servers (e.g. the SSH broker). Called once
-   * per session together with contextSpawn; the returned HTTP spec is included
-   * in `session/new mcpServers` (and session/load/resume) so the agent reaches
-   * the broker with a session-bound bearer token the daemon minted.
+   * Optional per-session remote MCP servers (e.g. the SSH broker and the
+   * per-server MCP broker endpoints). Called once per session together with
+   * contextSpawn; returned HTTP specs are included in `session/new mcpServers`
+   * (and session/load/resume) so the agent reaches each broker with a
+   * session-bound bearer token the daemon minted. Returning an array is the
+   * canonical form; a single spec remains accepted for compatibility.
    */
   extraMcpSpawn?: (
     threadRoot: string,
     channelId?: string,
     sessionKey?: string,
-  ) => Promise<AcpMcpServerSpec | undefined>
+  ) => Promise<AcpMcpServerSpec[] | AcpMcpServerSpec | undefined>
   /** Handshake deadlines. See {@link AcpClientTimeouts}. */
   timeouts?: AcpClientTimeouts
 }
@@ -438,7 +440,8 @@ export class AcpClient {
         channelId,
         threadId,
       )
-      if (extra) mcpServers.push(extra)
+      if (Array.isArray(extra)) mcpServers.push(...extra)
+      else if (extra) mcpServers.push(extra)
     }
     if (generation !== this.generation) throw new Error('ACP connection changed during session setup')
     process.stderr.write(

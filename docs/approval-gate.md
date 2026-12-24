@@ -1,16 +1,17 @@
-# Daemon-side SSH approval gate (Phase 1)
+# Daemon-side approval gate (SSH Phase 1 + MCP Phase 2)
 
-This document describes the security gate added to the Zooid daemon for Phase 1
-(SSH capability). Other MCP credentials/tools move behind the same gate in
-Phase 2.
+This document describes the security gate in the Zooid daemon. Phase 1 moved
+SSH behind `ssh-broker`; Phase 2 moves the other MCP servers (Coolify,
+Home Assistant, TrueNAS, Pocket ID, Homelable, GitHub, CrowdSec) behind
+`mcp-broker` using the same trusted-broker + daemon-gate pattern.
 
 ## Why the gate is outside the agent
 
-The agent container has no SSH keys, no SSH profile config and no authority to
-grant itself permissions. The approval gate and its policy/classifier/grant
-store live in the zooid daemon (and its config lives in `zooid.yaml`, owned by
-infra, not in an agent-writable workspace). The remote `ssh-broker` service
-holds the SSH keys and asks the daemon before every host action.
+Agent containers hold no SSH keys, no MCP credentials and no authority to grant
+themselves permissions. The approval gate, policy/classifier and grant store
+live in the zooid daemon (their config lives in `zooid.yaml`, owned by infra,
+not in an agent-writable workspace). The remote `ssh-broker` and `mcp-broker`
+services hold the upstream credentials and ask the daemon before every action.
 
 - Agent → broker: remote MCP endpoint injected per ACP session by the daemon
   only for agents explicitly listed in `approvals.broker_agents`, authenticated
@@ -79,6 +80,39 @@ resolve it (e.g. 👍 on an L2 prompt is ignored).
 - Timeout (`prompt_timeout_seconds`, default 120 s): deny fail-closed, pending
   prompt cleaned up, timeout notice posted.
 
+## MCP risk policy (Phase 2, `packages/core/src/mcp-policy.ts`)
+
+MCP calls are classified from an **explicit per-server table** of reviewed tool
+names (plus explicit `action` enums for action-multiplexed tools). There are no
+broad regexes: a mutation can only become L0 by being listed. Unknown servers,
+tools, missing/invalid actions, `reveal: true` credential-read flags, invalid
+arguments, and anything unparseable fail closed to an **unclassified one-shot
+prompt** (👍 allow once / 👎 deny, never a grant).
+
+| Tier | Meaning | Examples (curated) | Gate decision |
+|---|---|---|---|
+| **L0** | explicit read-only allowlist | `coolify.list_applications`, `get_infrastructure_overview`, `diagnose_app`; `ha.homeassistant__GetLiveContext`, `llm__GetDateTime`; `truenas.list_pools`, `get_app_config`; `pocketid.user_list`, `oidc_client_get`; `homelable.list_node_summaries`, `search_documentation`; `github.get_me`, `list_pull_requests`, `search_code`; `crowdsec.crowdsec_alerts` | auto-allow + audit only, no prompt |
+| **L1** | explicit reversible mutation | `coolify.application` action `update`/`create_*`, `deploy`, `control` start/restart; `ha.light__HassLightSet`, `intent__HassTurnOn`; `truenas.update_dataset`, `create_snapshot`; `pocketid.user_update`, `oidc_client_update`; `homelable.update_node`, `create_document`; `github.create_pull_request`, `add_issue_comment`; `crowdsec_add_decision` | Matrix prompt: 👍 once · 🔁 L1 grant (15 min) · 👎 deny |
+| **L2** | explicit destructive/high-impact | `coolify.application.delete`, `control.stop`, `service.delete`/`stop_application`, `stop_all_apps`, `scheduled_tasks.run_once`, `hetzner.create_server`; `ha.cover__HassOpenCover`, `lock__HassUnlock`; `truenas.delete_dataset`, `stop_app`, `rollback_snapshot`; `pocketid.user_delete`; `homelable.delete_node`; `github.delete_file`, `merge_pull_request`; `crowdsec_delete_decision` | Matrix prompt with 🔥 approve once · 👎 deny; never grant-covered |
+| **deny** | hard-deny list | `coolify.system` action `disable_api` | auto-reject + hard-deny statement, no prompt |
+| **unknown** | not explicitly listed / unparseable / reveal flag | any unreviewed tool/action or `reveal: true` read | one-shot 👍/👎 prompt, no grant |
+
+MCP Matrix prompts show the exact `server.tool` target in the header (e.g.
+`🔐 infra wants to run: coolify.application`), then the pretty-printed JSON
+arguments in a code block; outcomes/receipts/hard-deny texts also name
+`server.tool` and include the bounded arguments. L1 grants are scoped to
+`(room, thread, agent, server)` (not tool), TTL 15 min default, and are
+isolated from SSH grants even when a profile and server share a name. L2 and
+unknown calls are always one-shot.
+
+Argument bounds: compact canonical JSON must be ≤ 32 KiB and pretty-printed
+display ≤ 16,000 characters; larger calls are denied `ARGUMENTS_TOO_LONG`
+before prompting so the owner never approves hidden arguments. Audit records
+store `args` bounded to 4 KiB with an explicit truncation marker plus the full
+`args_sha256` of canonical JSON. Tool names are passed through unchanged, so
+OpenCode tool names remain `<server>_<tool>` (one remote MCP spec per server
+name, e.g. `coolify`, `ha`, `github`).
+
 ## Configuration
 
 ```yaml
@@ -96,7 +130,31 @@ approvals:
     maripop: { posture: permissive } # wider L0 (e.g. git read-only)
   agents:
     infra: { posture: strict, extra_l0: [custom-read] }
+  mcp: # optional; absent/empty disables MCP broker injection
+    broker_url: http://mcp-broker.coolify.lan # or env MCP_BROKER_URL
+    agents:
+      infra: [coolify, ha, truenas, pocketid, homelable, crowdsec]
+      infra-local: [coolify, ha, truenas, pocketid, homelable, crowdsec]
+      dev: [coolify, github]
+      smarthome: [ha]
+      reviewer: [github]
+      brief: [github]
+      teacher: [github]
 ```
+
+`approvals.mcp` is optional and defaults to absent/empty (no MCP broker
+injection). `mcp.broker_url` is a base URL (http/https, no userinfo/query/
+fragment); the daemon injects one remote HTTP MCP server per allowlisted server
+name at `<broker_url>/mcp/<server>` with the same per-session bearer token.
+`mcp.agents` is a strict mapping of declared matrix-bound agent names to
+non-empty, duplicate-free lists of MCP server names (pattern
+`[A-Za-z0-9][A-Za-z0-9._-]{0,63}`); unknown keys/fields, unknown agents,
+non-matrix agents, duplicates and empty lists fail config load. `MCP_BROKER_URL`
+optionally overrides `approvals.mcp.broker_url`; if agents are configured but
+no URL is available at startup, the daemon fails closed with a startup error.
+This example mirrors the current per-agent configs (dev also has GitHub; teacher
+is included per owner mapping even though its local file currently has no MCP
+block).
 
 Daemon env:
 
@@ -104,14 +162,17 @@ Daemon env:
   internal API is not started and broker calls fail closed).
 - `APPROVAL_GATE_PORT` (default `9100`), `APPROVAL_GATE_HOST` (default `0.0.0.0`).
 - `SSH_BROKER_MCP_URL` optional override for `approvals.broker_url`.
+- `MCP_BROKER_URL` optional override for `approvals.mcp.broker_url`.
 
 `approvals` is optional; without it the gate, API and broker MCP injection are
 disabled (existing behaviour unchanged). With `approvals` present and a matrix
-transport, the daemon starts the internal API and injects the remote HTTP MCP
-server only into the ACP `session/new`/`loadSession`/`resumeSession`
-`mcpServers` of agents listed in `approvals.broker_agents`; those agents get a
-per-session token minted and revoked when the ACP session ends. All other
-agents get no broker server, no token and no broker tools.
+transport, the daemon starts the internal API and injects the remote HTTP SSH
+server for agents in `approvals.broker_agents` and one remote HTTP MCP server
+per server name in `approvals.mcp.agents[agent]`. All injected specs for a
+session share one per-session token, minted when the ACP session is created and
+revoked when it ends. Agents absent from both allowlists get no broker server,
+no token and no broker tools. If an agent is on both allowlists, its session
+receives both the SSH spec and all its MCP server specs.
 
 `broker_agents` is a strict allowlist and defaults to `[]`: if it is absent or
 empty, no agent receives the broker injection, so a missing field or config
@@ -125,15 +186,31 @@ be shorter than the broker's `APPROVAL_GATE_TIMEOUT_MS`.
 
 `POST $APPROVAL_GATE_URL/v1/approvals/authorize`
 
-- Auth: `Authorization: Bearer $APPROVAL_GATE_SERVICE_TOKEN` (constant-time
-  digest compare; 401 otherwise).
-- Body JSON (max 256 KiB): `session_token` (required), `tool` (required),
-  `profile` (required), optional `command`, `remote_path`, `bytes`, `sha256`,
-  `overwrite`, `mode`, `session_name`, `session_type`, `request_id`. Wrong
-  types/missing required fields return a deny (`INVALID_REQUEST`).
+- Auth header: `Authorization` with the shared service credential in the Bearer scheme (constant-time digest compare; 401 otherwise).
+- SSH Phase 1 contract (unchanged): body JSON has `session_token` (required),
+  `tool` (required), `profile` (required), optional `command`, `remote_path`,
+  `bytes`, `sha256`, `overwrite`, `mode`, `session_name`, `session_type`,
+  `request_id`. Omitting `kind` or sending `kind: "ssh"` selects this path.
+- MCP Phase 2 contract: send `kind: "mcp"` with `session_token`, `server`,
+  `tool`, `arguments` (JSON object, required), optional `request_id`. The gate
+  verifies the session token exists and the bound agent's `approvals.mcp.agents`
+  allowlist contains `server` (`MCP_SERVER_NOT_ALLOWED` otherwise), validates
+  arguments (`INVALID_ARGUMENTS` / `ARGUMENTS_TOO_LONG`), classifies via the MCP
+  policy table, and returns the same `GateDecision` shape. Unknown `kind` is
+  `INVALID_REQUEST`.
 - Response (HTTP 200) `GateDecision`:
   `{ decision: 'allow'|'deny', code, reason, tier?, rule?, classification?,
   grant_id?, grant_expires_at?, request_id }`.
+- `POST $APPROVAL_GATE_URL/v1/approvals/session/validate` (service bearer
+  required) with `{ session_token, server?, request_id? }` returns
+  `{ ok: true, agent, server? }` or `{ ok: false, code, reason }`. The MCP
+  broker calls it on every `/mcp/<server>` request (including initialize and
+  `tools/list`) to validate the session bearer and the agent→server allowlist
+  without making a policy decision. Any non-200/malformed response or gate error
+  fails closed.
+- MCP brokers fail closed on unreachable/timeout/non-200/malformed gate
+  responses/any decision other than `allow`; `tools/list` also requires a valid
+  session bearer (validated via the endpoint above) before proxying upstream.
 - `GET /healthz` returns `{status:'ok', service:'approval-gate'}` (no secrets).
 - Any non-200/JSON error is treated by the broker as deny. There is no API to
   approve or revoke; only owner Matrix reactions/replies do that. Session tokens
@@ -143,15 +220,28 @@ be shorter than the broker's `APPROVAL_GATE_TIMEOUT_MS`.
 ## Audit (Loki)
 
 Every decision emits one JSON line to daemon stdout (collected by the existing
-Alloy/Loki pipeline):
+Alloy/Loki pipeline). SSH records keep the Phase 1 shape; MCP records add
+`kind: "mcp"`, `server`, `tool`, `args` (bounded pretty JSON with an explicit
+truncation marker) and `args_sha256` (SHA-256 of canonical JSON) and omit
+`profile`:
+
+```json
+{"event":"approval.audit","ts":"...","request_id":"...","kind":"mcp","server":"coolify","tool":"application","args":"{\n  \"action\": \"update\", ...","args_sha256":"...","decision":"allow","code":"ALLOWED","source":"l0|grant|prompt|hard-deny|timeout|fail-closed","tier":"L0|L1|L2|unknown","rule":"L1:mcp:coolify.application.update","reason":"...","agent":"infra","room_id":"!...","thread_root":"$...","grant_id":"...","grant_expires_at":"...","duration_ms":1}
+```
+
+SSH audit record example:
 
 ```json
 {"event":"approval.audit","ts":"...","request_id":"...","decision":"allow","code":"ALLOWED","source":"l0|grant|prompt|hard-deny|timeout|fail-closed","tier":"L0|L1|L2|unknown","rule":"...","reason":"...","tool":"run-command","profile":"coolify","agent":"infra","room_id":"!...","thread_root":"$...","command":"...","command_sha256":"...","action":"...","grant_id":"...","grant_expires_at":"...","duration_ms":1}
 ```
 
-Grant creation/revocation emits `{"event":"approval.grant", ...}`. Session
-tokens are never logged. Query example:
-`{container=~".*zooid.*"} | json | event="approval.audit"`.
+Grant creation/revocation emits `{"event":"approval.grant", ...}` including
+`kind` (`ssh`|`mcp`) and, for MCP grants, `server`. MCP grants are scoped to
+`(room, thread, agent, server)` and isolated from SSH grants even when a
+profile and server share a name (e.g. `coolify`). Session tokens are never
+logged. Query examples:
+`{container=~".*zooid.*"} | json | event="approval.audit"` and
+`{container=~".*zooid.*"} | json | event="approval.audit" | kind="mcp"`.
 
 ## Tests
 
@@ -165,14 +255,28 @@ tokens are never logged. Query example:
   `approval-gate.test.ts` — policy postures, grant scope/TTL/replacement/revoke,
   session tokens, gate allow/deny/timeout/unknown/hard-deny/invalid request
   paths, audit records.
+- `packages/core/src/mcp-policy.test.ts` — explicit per-server policy table
+  (curated L0/L1/L2/hard-deny with real tool names for Coolify, Home Assistant,
+  TrueNAS, Pocket ID, Homelable, GitHub, CrowdSec), unknown/unparseable/action/
+  reveal fail-closed tests, canonical JSON/SHA-256/limits/audit bounding.
+- `packages/core/src/approval-gate-mcp.test.ts` — MCP L0/L1/L2/unknown/deny
+  flows, grants scoped per server and isolated from SSH, TTL/revoke, per-agent
+  server allowlist enforcement, session validation endpoint contract,
+  malformed/oversized arguments, hard-deny, prompt timeout/failure fail-closed,
+  audit fields (`kind`, `server`, `tool`, `args`, `args_sha256`).
 - `packages/transport-matrix/src/approval-gate-matrix.test.ts` — prompt content,
   seeded reactions, owner-only reactions/replies, L1 👍/🔁 receipt/🛑/revoke,
-  L2 🔥/👎 (👍 ignored), unknown, hard-deny.
+  L2 🔥/👎 (👍 ignored), unknown, hard-deny; MCP prompt header
+  (`server.tool`), pretty JSON arguments/truncation, outcomes/receipts/hard-deny.
 - `packages/cli/src/daemon/approval-api.test.ts`,
   `packages/cli/src/build-registry.approvals.test.ts`,
-  `packages/acp-client/src/acp-client.extra-mcp.test.ts` — API auth/contract,
-  allowlisted-only session-token MCP injection (absent/empty list injects
-  nothing; non-allowlisted matrix agents get no token/server), revocation on
+  `packages/acp-client/src/acp-client.extra-mcp.test.ts` — API auth/contract
+  (SSH + MCP `kind` + session validate), allowlisted-only per-session token MCP
+  injection for single/multiple servers, combined SSH+MCP specs, revocation on
   session end; `packages/core/src/config.approvals.test.ts` covers
-  `broker_agents` parsing, defaults and validation (unknown/duplicate/
-  non-matrix).
+  `broker_agents` and `mcp.broker_url`/`mcp.agents` parsing, defaults and
+  validation (unknown/duplicate/non-matrix/bad server names).
+- Companion broker: `MatrixAgent/apps/mcp-broker/test/*.test.ts` — config/
+  secret-mode checks, gate client auth/timeout/malformed fail-closed, mock
+  stdio+HTTP upstream proxying (exact args, deny blocks upstream, errors) and
+  session validation on `tools/list`/`tools/call`.

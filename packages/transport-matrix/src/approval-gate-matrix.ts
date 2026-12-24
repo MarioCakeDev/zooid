@@ -4,8 +4,11 @@ import {
   DENY_REACTION,
   DESTRUCTIVE_CONFIRM_REACTION,
   GRANT_REACTION,
+  MCP_ARGUMENTS_PROMPT_MAX_CHARS,
   REVOKE_REACTION,
+  boundText,
   gateReactionForKey,
+  prettyMcpJson,
   type ApprovalGate,
   type ApprovalGateHooks,
   type ApprovalGrant,
@@ -76,14 +79,101 @@ function grantUntil(grant: ApprovalGrant): string {
   return new Date(grant.expiresAt).toISOString().replace(/\.\d{3}Z$/, 'Z')
 }
 
+function isMcp(request: ApprovalPromptRequest): boolean {
+  return request.kind === 'mcp'
+}
+
+function requestTarget(request: ApprovalPromptRequest): string {
+  return isMcp(request)
+    ? `${request.server ?? '(unknown-server)'}.${request.tool}`
+    : `${request.brokerName}.${request.tool}`
+}
+
+function mcpArgumentsText(request: ApprovalPromptRequest): string {
+  let pretty: string
+  try {
+    pretty = prettyMcpJson(request.arguments ?? {})
+  } catch {
+    pretty = JSON.stringify(request.arguments ?? {}, null, 2) ?? '{}'
+  }
+  return boundText(pretty, MCP_ARGUMENTS_PROMPT_MAX_CHARS)
+}
+
 export function formatPromptBlocks(request: ApprovalPromptRequest): {
   body: string
   formattedBody: string
 } {
+  const expires = expiryLabel(request.expiresAt)
+
+  if (isMcp(request)) {
+    const target = requestTarget(request)
+    const args = mcpArgumentsText(request)
+    const fence = fenceFor(args)
+    const argsBlock = `${fence}\n${args}\n${fence}`
+    const htmlArgs = `<pre><code>${escapeHtml(args)}</code></pre>`
+    const htmlExpires = `Request expires ${escapeHtml(expires)}.`
+    if (request.tier === 'L2') {
+      const body = [
+        `⚠️ DESTRUCTIVE — ${request.agentName} wants to run: ${target}`,
+        '',
+        'MCP arguments:',
+        argsBlock,
+        '',
+        `🔥 approve this MCP call once · ${DENY_REACTION} deny`,
+        `Request expires ${expires}.`,
+      ].join('\n')
+      const formattedBody = [
+        `<p>⚠️ <b>DESTRUCTIVE</b> — <b>${escapeHtml(request.agentName)}</b> wants to run: <b>${escapeHtml(target)}</b></p>`,
+        '<p>MCP arguments:</p>',
+        htmlArgs,
+        `<p>${DESTRUCTIVE_CONFIRM_REACTION} approve this MCP call once · ${DENY_REACTION} deny</p>`,
+        `<p>${htmlExpires}</p>`,
+      ].join('')
+      return { body, formattedBody }
+    }
+    if (request.tier === 'unknown') {
+      const body = [
+        `⚠️ Unclassified MCP call — ${request.agentName} wants to run: ${target}`,
+        '',
+        'MCP arguments:',
+        argsBlock,
+        '',
+        `${ALLOW_ONCE_REACTION} allow once · ${DENY_REACTION} deny`,
+        `Request expires ${expires}.`,
+      ].join('\n')
+      const formattedBody = [
+        `<p>⚠️ <b>Unclassified MCP call</b> — <b>${escapeHtml(request.agentName)}</b> wants to run: <b>${escapeHtml(target)}</b></p>`,
+        '<p>MCP arguments:</p>',
+        htmlArgs,
+        `<p>${ALLOW_ONCE_REACTION} allow once · ${DENY_REACTION} deny</p>`,
+        `<p>${htmlExpires}</p>`,
+      ].join('')
+      return { body, formattedBody }
+    }
+    const minutes = Math.max(1, Math.round(request.grantTtlMs / 60_000))
+    const server = request.server ?? 'unknown'
+    const body = [
+      `🔐 ${request.agentName} wants to run: ${target}`,
+      '',
+      'MCP arguments:',
+      argsBlock,
+      '',
+      `${ALLOW_ONCE_REACTION} allow once · ${GRANT_REACTION} allow L1 MCP tools on ${server} for ${minutes} min (this thread) · ${DENY_REACTION} deny`,
+      `Request expires ${expires}.`,
+    ].join('\n')
+    const formattedBody = [
+      `<p>🔐 <b>${escapeHtml(request.agentName)}</b> wants to run: <b>${escapeHtml(target)}</b></p>`,
+      '<p>MCP arguments:</p>',
+      htmlArgs,
+      `<p>${ALLOW_ONCE_REACTION} allow once · ${GRANT_REACTION} allow L1 MCP tools on <b>${escapeHtml(server)}</b> for ${minutes} min (this thread) · ${DENY_REACTION} deny</p>`,
+      `<p>${htmlExpires}</p>`,
+    ].join('')
+    return { body, formattedBody }
+  }
+
   const tool = `${request.brokerName}.${request.tool}`
   const action = capAction(request.action)
   const fence = fenceFor(action)
-  const expires = expiryLabel(request.expiresAt)
   const commandBlock = `${fence}\n${action}\n${fence}`
   const htmlAction = `<pre><code>${escapeHtml(action)}</code></pre>`
   const htmlExpires = `Request expires ${escapeHtml(expires)}.`
@@ -98,7 +188,7 @@ export function formatPromptBlocks(request: ApprovalPromptRequest): {
       `Request expires ${expires}.`,
     ].join('\n')
     const formattedBody = [
-      `<p>⚠️ <b>DESTRUCTIVE</b> — <b>${escapeHtml(request.agentName)}</b> wants to run <b>${escapeHtml(tool)}</b> on <b>${escapeHtml(request.profile)}</b></p>`,
+      `<p>⚠️ <b>DESTRUCTIVE</b> — <b>${escapeHtml(request.agentName)}</b> wants to run <b>${escapeHtml(tool)}</b> on <b>${escapeHtml(request.profile ?? '')}</b></p>`,
       htmlAction,
       `<p>${DESTRUCTIVE_CONFIRM_REACTION} approve this command once · ${DENY_REACTION} deny</p>`,
       `<p>${htmlExpires}</p>`,
@@ -116,7 +206,7 @@ export function formatPromptBlocks(request: ApprovalPromptRequest): {
       `Request expires ${expires}.`,
     ].join('\n')
     const formattedBody = [
-      `<p>⚠️ <b>Unclassified command</b> — <b>${escapeHtml(request.agentName)}</b> wants to run <b>${escapeHtml(tool)}</b> on <b>${escapeHtml(request.profile)}</b></p>`,
+      `<p>⚠️ <b>Unclassified command</b> — <b>${escapeHtml(request.agentName)}</b> wants to run <b>${escapeHtml(tool)}</b> on <b>${escapeHtml(request.profile ?? '')}</b></p>`,
       htmlAction,
       `<p>${ALLOW_ONCE_REACTION} allow once · ${DENY_REACTION} deny</p>`,
       `<p>${htmlExpires}</p>`,
@@ -134,9 +224,9 @@ export function formatPromptBlocks(request: ApprovalPromptRequest): {
     `Request expires ${expires}.`,
   ].join('\n')
   const formattedBody = [
-    `<p>🔐 <b>${escapeHtml(request.agentName)}</b> wants to run <b>${escapeHtml(tool)}</b> on <b>${escapeHtml(request.profile)}</b></p>`,
+    `<p>🔐 <b>${escapeHtml(request.agentName)}</b> wants to run <b>${escapeHtml(tool)}</b> on <b>${escapeHtml(request.profile ?? '')}</b></p>`,
     htmlAction,
-    `<p>${ALLOW_ONCE_REACTION} allow once · ${GRANT_REACTION} allow L1 mutations on <b>${escapeHtml(request.profile)}</b> for ${minutes} min (this thread) · ${DENY_REACTION} deny</p>`,
+    `<p>${ALLOW_ONCE_REACTION} allow once · ${GRANT_REACTION} allow L1 mutations on <b>${escapeHtml(request.profile ?? '')}</b> for ${minutes} min (this thread) · ${DENY_REACTION} deny</p>`,
     `<p>${htmlExpires}</p>`,
   ].join('')
   return { body, formattedBody }
@@ -144,6 +234,20 @@ export function formatPromptBlocks(request: ApprovalPromptRequest): {
 
 export function outcomeText(outcome: ApprovalPromptOutcome): string {
   const { request } = outcome
+  const target = requestTarget(request)
+  if (isMcp(request)) {
+    const server = request.server ?? 'unknown'
+    if (outcome.outcome === 'timeout') {
+      return `⌛ Approval timed out — denied: ${target} on MCP server ${server}.`
+    }
+    if (outcome.outcome === 'deny') {
+      return `❌ Denied — ${target} on MCP server ${server}.`
+    }
+    const args = mcpArgumentsText(request)
+    const fence = fenceFor(args)
+    const prefix = request.tier === 'L2' ? '🔥 Approved once' : '✅ Approved once'
+    return `${prefix} — ${target} on MCP server ${server}.\n\n${fence}\n${args}\n${fence}`
+  }
   const tool = `${request.brokerName}.${request.tool}`
   if (outcome.outcome === 'timeout') {
     return `⌛ Approval timed out — denied: ${tool} on ${request.profile}.`
@@ -160,6 +264,13 @@ export function outcomeText(outcome: ApprovalPromptOutcome): string {
 
 export function grantReceiptText(grant: ApprovalGrant): string {
   const minutes = grantMinutes(grant)
+  if (grant.kind === 'mcp') {
+    const server = grant.server ?? grant.profile
+    return [
+      `🟢 Granted: L1 MCP tools on ${server} for ${grant.agentName} in this thread for ${minutes} min (until ${grantUntil(grant)}).`,
+      `React ${REVOKE_REACTION} or reply \`revoke\` to end. Grant ${grant.id.slice(0, 8)}.`,
+    ].join('\n')
+  }
   return [
     `🟢 Granted: L1 mutations on ${grant.profile} for ${grant.agentName} in this thread for ${minutes} min (until ${grantUntil(grant)}).`,
     `React ${REVOKE_REACTION} or reply \`revoke\` to end. Grant ${grant.id.slice(0, 8)}.`,
@@ -167,14 +278,30 @@ export function grantReceiptText(grant: ApprovalGrant): string {
 }
 
 export function grantRevokedText(grant: ApprovalGrant): string {
+  if (grant.kind === 'mcp') {
+    const server = grant.server ?? grant.profile
+    return `🛑 Revoked: L1 MCP tools on ${server} for ${grant.agentName} (grant ${grant.id.slice(0, 8)}).`
+  }
   return `🛑 Revoked: L1 mutations on ${grant.profile} for ${grant.agentName} (grant ${grant.id.slice(0, 8)}).`
 }
 
 export function hardDenyText(request: ApprovalPromptRequest, classification: Classification): string {
-  const tool = `${request.brokerName}.${request.tool}`
+  const target = requestTarget(request)
+  if (isMcp(request)) {
+    const server = request.server ?? 'unknown'
+    const args = mcpArgumentsText(request)
+    const fence = fenceFor(args)
+    return [
+      `⛔ Denied by policy (${classification.rule}): ${target} on MCP server ${server}`,
+      '',
+      `${fence}\n${args}\n${fence}`,
+      '',
+      classification.reason,
+    ].join('\n')
+  }
   const fence = fenceFor(request.action)
   return [
-    `⛔ Denied by policy (${classification.rule}): ${tool} on ${request.profile}`,
+    `⛔ Denied by policy (${classification.rule}): ${target} on ${request.profile}`,
     '',
     `${fence}\n${capAction(request.action)}\n${fence}`,
     '',

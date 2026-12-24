@@ -265,7 +265,7 @@ export type ExtraMcpSpawnFactory = (
   threadRoot: string,
   channelId?: string,
   sessionKey?: string,
-) => Promise<AcpMcpServerSpec | undefined>
+) => Promise<AcpMcpServerSpec[] | AcpMcpServerSpec | undefined>
 
 export class AcpAgentRegistry implements AcpRegistry {
   readonly opts: AcpAgentRegistryOptions

@@ -134,4 +134,74 @@ approvals:
   ])('rejects %s', (_name, yaml, pattern) => {
     expect(() => loadZooidConfig(cfg(yaml))).toThrow(pattern)
   })
+
+  it('parses approvals.mcp broker URL and per-agent server allowlists', () => {
+    const config = loadZooidConfig(
+      cfg(`approvals:
+  mcp:
+    broker_url: http://mcp-broker.coolify.lan
+    agents:
+      dev: [coolify, github]
+`),
+    )
+    expect(config.approvals?.mcp).toEqual({
+      broker_url: 'http://mcp-broker.coolify.lan',
+      agents: {
+        dev: ['coolify', 'github'],
+      },
+    })
+  })
+
+  it('accepts an empty approvals.mcp block as disabled injection', () => {
+    const config = loadZooidConfig(cfg('approvals:\n  mcp: {}'))
+    expect(config.approvals?.mcp).toEqual({ agents: {} })
+  })
+
+  it('rejects invalid approvals.mcp shapes and non-matrix/unknown agents', () => {
+    const cases: Array<[string, string, RegExp]> = [
+      ['scalar mcp', 'approvals:\n  mcp: dev', /approvals\.mcp: must be a mapping/],
+      ['unknown mcp field', 'approvals:\n  mcp:\n    url: http://x', /approvals\.mcp\.url: unknown field/],
+      ['bad mcp url', 'approvals:\n  mcp:\n    broker_url: "not a url"', /approvals\.mcp\.broker_url: invalid URL/],
+      ['non-http mcp url', 'approvals:\n  mcp:\n    broker_url: ftp://x', /approvals\.mcp\.broker_url: must use http/],
+      ['userinfo mcp url', 'approvals:\n  mcp:\n    broker_url: http://u:p@x', /must not contain userinfo/],
+      ['query mcp url', 'approvals:\n  mcp:\n    broker_url: http://x/?a=1', /must not contain a query/],
+      ['scalar agents', 'approvals:\n  mcp:\n    agents: dev', /approvals\.mcp\.agents: must be a mapping/],
+      ['non-array servers', 'approvals:\n  mcp:\n    agents:\n      dev: coolify', /approvals\.mcp\.agents\.dev: must be an array/],
+      ['empty servers', 'approvals:\n  mcp:\n    agents:\n      dev: []', /must list at least one MCP server/],
+      ['bad server name', 'approvals:\n  mcp:\n    agents:\n      dev: ["bad name"]', /must be an MCP server name/],
+      ['non-string server', 'approvals:\n  mcp:\n    agents:\n      dev: [1]', /must be an MCP server name/],
+      ['duplicate server', 'approvals:\n  mcp:\n    agents:\n      dev: [coolify, coolify]', /duplicate server "coolify"/],
+      ['unknown agent', 'approvals:\n  mcp:\n    agents:\n      ghost: [coolify]', /approvals\.mcp\.agents\.ghost: unknown agent "ghost"/],
+    ]
+    for (const [_name, yaml, pattern] of cases) {
+      expect(() => loadZooidConfig(cfg(yaml)), _name).toThrow(pattern)
+    }
+    const httpOnly = `
+runtime: local
+transports:
+  matrix:
+    type: matrix
+    homeserver: http://localhost:8448
+    as_token: t
+    hs_token: h
+    user_namespace: '@.*:example.org'
+    admins: ['@owner:example.org']
+  http-local:
+    type: http
+agents:
+  api:
+    workdir: .
+    acp: { preset: opencode }
+    http:
+      transport: http-local
+approvals:
+  mcp:
+    broker_url: http://mcp-broker.coolify.lan
+    agents:
+      api: [coolify]
+`
+    expect(() => loadZooidConfig(httpOnly)).toThrow(
+      /approvals\.mcp\.agents\.api: agent "api" is not matrix-bound/,
+    )
+  })
 })

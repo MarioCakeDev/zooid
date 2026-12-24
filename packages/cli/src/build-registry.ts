@@ -28,7 +28,12 @@ import {
   buildContextServerSpec,
   contextContainerMounts,
 } from '@zooid/context-mcp'
-import { PRESETS, type PresetMount, type PresetName } from '@zooid/acp-client'
+import {
+  PRESETS,
+  type AcpMcpServerSpec,
+  type PresetMount,
+  type PresetName,
+} from '@zooid/acp-client'
 
 export interface BuildAcpRegistryOptions {
   /** Override the runtime selection (tests). */
@@ -80,6 +85,8 @@ export interface BuildAcpRegistryOptions {
   approvalGate?: ApprovalGate
   /** Remote SSH broker MCP endpoint injected into matrix-bound agents' ACP sessions. */
   sshBroker?: { url: string; name?: string }
+  /** Remote MCP broker base URL (per-server endpoints derived as /mcp/<server>). */
+  mcpBroker?: { url: string }
 }
 
 type ImageProvenance = 'agent' | 'workforce' | `preset:${PresetName}` | 'unresolved'
@@ -372,29 +379,57 @@ function buildExtraMcpSpawns(
   cfg: ZooidConfig,
   opts: BuildAcpRegistryOptions,
 ): Record<string, ExtraMcpSpawnFactory | undefined> | undefined {
-  if (!opts.approvalGate || !opts.sshBroker) return undefined
+  if (!opts.approvalGate) return undefined
   const gate = opts.approvalGate
-  const broker = opts.sshBroker
-  const brokerName = broker.name ?? cfg.approvals?.broker_name ?? 'ssh'
-  const allowlist = cfg.approvals?.broker_agents ?? []
-  if (allowlist.length === 0) return undefined
+  const sshBroker = opts.sshBroker
+  const sshAgents = new Set(sshBroker ? (cfg.approvals?.broker_agents ?? []) : [])
+  const mcpAgents = new Map<string, string[]>()
+  if (opts.mcpBroker?.url) {
+    for (const [agentName, servers] of Object.entries(cfg.approvals?.mcp?.agents ?? {})) {
+      if (Array.isArray(servers) && servers.length > 0) mcpAgents.set(agentName, [...servers])
+    }
+  }
+  if (sshAgents.size === 0 && mcpAgents.size === 0) return undefined
+  const sshBrokerName = sshBroker?.name ?? cfg.approvals?.broker_name ?? 'ssh'
+  const mcpBaseUrl = opts.mcpBroker?.url.replace(/\/+$/, '')
   const result: Record<string, ExtraMcpSpawnFactory | undefined> = {}
-  for (const name of allowlist) {
+  const candidates = new Set<string>([...sshAgents, ...mcpAgents.keys()])
+  for (const name of candidates) {
     const agent = cfg.agents[name]
     if (!agent?.matrix) continue
+    const withSsh = sshAgents.has(name) && sshBroker !== undefined
+    const mcpServers = mcpAgents.get(name) ?? []
+    const withMcp = mcpBaseUrl !== undefined && mcpServers.length > 0
+    if (!withSsh && !withMcp) continue
     result[name] = async (threadRoot, channelId, sessionKey) => {
-      const sessionToken = gate.issueSessionToken({
+      const sessCred = gate.issueSessionToken({
         agentName: name,
         roomId: channelId ?? threadRoot,
         threadRoot,
         sessionKey: sessionKey ?? threadRoot,
+        ...(withSsh ? {} : { sshBroker: false }),
+        ...(withMcp ? { mcpServers: [...mcpServers] } : {}),
       })
-      return {
-        type: 'http',
-        name: brokerName,
-        url: broker.url,
-        headers: [{ name: 'Authorization', value: `Bearer ${sessionToken}` }],
+      const specs: AcpMcpServerSpec[] = []
+      if (withSsh && sshBroker) {
+        specs.push({
+          type: 'http',
+          name: sshBrokerName,
+          url: sshBroker.url,
+          headers: [{ name: 'Authorization', value: `Bearer ${sessCred}` }],
+        })
       }
+      if (withMcp && mcpBaseUrl) {
+        for (const server of mcpServers) {
+          specs.push({
+            type: 'http',
+            name: server,
+            url: `${mcpBaseUrl}/mcp/${encodeURIComponent(server)}`,
+            headers: [{ name: 'Authorization', value: `Bearer ${sessCred}` }],
+          })
+        }
+      }
+      return specs
     }
   }
   return Object.keys(result).length > 0 ? result : undefined

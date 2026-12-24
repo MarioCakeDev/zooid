@@ -85,6 +85,32 @@ export {
   DEFAULT_APPROVAL_PROMPT_TIMEOUT_SECONDS,
 } from './approval-policy.js'
 export {
+  MCP_POLICY,
+  KNOWN_MCP_SERVERS,
+  KNOWN_MCP_TOOL_CATALOGS,
+  MCP_ARGUMENTS_MAX_BYTES,
+  MCP_ARGUMENTS_PROMPT_MAX_CHARS,
+  MCP_ARGUMENTS_PROMPT_ESCAPED_MAX_CHARS,
+  htmlEscapeLength,
+  MCP_AUDIT_ARGS_MAX_CHARS,
+  classifyMcpAction,
+  validateMcpArguments,
+  canonicalizeMcpArguments,
+  canonicalizeJson,
+  canonicalJson,
+  prettyMcpJson,
+  boundText,
+  sha256Hex,
+} from './mcp-policy.js'
+export type {
+  McpActionPolicy,
+  McpToolPolicy,
+  McpServerPolicy,
+  McpPolicyTier,
+  ValidMcpArguments,
+  InvalidMcpArguments,
+} from './mcp-policy.js'
+export {
   GrantStore,
   SessionTokenStore,
   grantScopeKey,
@@ -115,6 +141,7 @@ export {
 export { APPROVAL_PROMPT_ACTION_LIMIT_CHARS } from './approval-types.js'
 export type {
   ApprovalConfig,
+  ApprovalMcpConfig,
   ApprovalPolicyRuleConfig,
   ApprovalPosture,
   ApprovalTier,
@@ -130,4 +157,5 @@ export type {
   GateDecision,
   GatePromptAnswer,
   SessionTokenBinding,
+  SessionValidationResult,
 } from './approval-types.js'
