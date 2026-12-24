@@ -16,6 +16,7 @@ import {
   loadZooidConfig,
   mergeCliFlags,
   resolveAgentRuntime,
+  validateApprovalBrokerUrl,
   type CliFlags,
   type TapEvent,
   type SessionLifecycleEvent,
@@ -147,6 +148,7 @@ export async function startDaemon(opts: StartDaemonOpts = {}): Promise<DaemonHan
 
   let approvalGate: ApprovalGate | undefined
   let sshBroker: { url: string; name?: string } | undefined
+  let mcpBroker: { url: string } | undefined
   if (config.approvals && matrix) {
     const fallbackOwners = matrix.transport.admins ?? []
     const owners =
@@ -175,6 +177,21 @@ export async function startDaemon(opts: StartDaemonOpts = {}): Promise<DaemonHan
       }
       sshBroker = { url: brokerUrl, name: config.approvals.broker_name }
     }
+    const mcpConfig = config.approvals.mcp
+    if (mcpConfig) {
+      const mcpBrokerUrl =
+        process.env.MCP_BROKER_URL?.trim() || mcpConfig.broker_url?.trim()
+      const hasMcpAgents = Object.keys(mcpConfig.agents).length > 0
+      if (mcpBrokerUrl) {
+        mcpBroker = {
+          url: validateApprovalBrokerUrl(mcpBrokerUrl, 'MCP broker URL'),
+        }
+      } else if (hasMcpAgents) {
+        throw new Error(
+          'approvals.mcp: broker_url is required (or set MCP_BROKER_URL) when mcp.agents is configured',
+        )
+      }
+    }
   }
 
   const runDir = opts.agentsDir
@@ -202,6 +219,7 @@ export async function startDaemon(opts: StartDaemonOpts = {}): Promise<DaemonHan
     daemonHome: process.env.HOME,
     approvalGate,
     sshBroker,
+    mcpBroker,
   })
   const agentNames = Object.keys(config.agents)
 

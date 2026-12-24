@@ -4,6 +4,7 @@ import { parse } from 'yaml'
 import type { AcpAgentSpec } from './acp-types.js'
 import type {
   ApprovalConfig,
+  ApprovalMcpConfig,
   ApprovalPolicyRuleConfig,
   ApprovalPosture,
 } from './approval-types.js'
@@ -1513,6 +1514,92 @@ function parseApprovalRules(
   return out
 }
 
+const MCP_SERVER_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/
+
+export function validateApprovalBrokerUrl(raw: unknown, field: string): string {
+  if (typeof raw !== 'string' || raw.trim().length === 0) {
+    throw new Error(`${field}: must be a non-empty URL`)
+  }
+  const url = raw.trim()
+  let parsed: URL
+  try {
+    parsed = new URL(url)
+  } catch {
+    throw new Error(`${field}: invalid URL`)
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error(`${field}: must use http:// or https://`)
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error(`${field}: must not contain userinfo`)
+  }
+  if (parsed.search || parsed.hash) {
+    throw new Error(`${field}: must not contain a query string or fragment`)
+  }
+  if (!parsed.hostname) throw new Error(`${field}: invalid URL`)
+  return url
+}
+
+function parseApprovalMcp(raw: unknown): ApprovalMcpConfig {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error('approvals.mcp: must be a mapping')
+  }
+  const r = raw as Record<string, unknown>
+  const allowed = new Set(['broker_url', 'agents'])
+  for (const key of Object.keys(r)) {
+    if (!allowed.has(key)) {
+      throw new Error(
+        `approvals.mcp.${key}: unknown field (allowed: ${[...allowed].join(', ')})`,
+      )
+    }
+  }
+  const brokerUrl =
+    r.broker_url !== undefined
+      ? validateApprovalBrokerUrl(r.broker_url, 'approvals.mcp.broker_url')
+      : undefined
+  const agents: Record<string, string[]> = {}
+  if (r.agents !== undefined) {
+    if (!r.agents || typeof r.agents !== 'object' || Array.isArray(r.agents)) {
+      throw new Error('approvals.mcp.agents: must be a mapping of agent name to MCP server list')
+    }
+    for (const [agentName, rawServers] of Object.entries(r.agents as Record<string, unknown>)) {
+      if (agentName.trim().length === 0) {
+        throw new Error('approvals.mcp.agents: agent names must be non-empty')
+      }
+      if (!Array.isArray(rawServers)) {
+        throw new Error(`approvals.mcp.agents.${agentName}: must be an array of MCP server names`)
+      }
+      if (rawServers.length === 0) {
+        throw new Error(`approvals.mcp.agents.${agentName}: must list at least one MCP server`)
+      }
+      if (rawServers.length > 64) {
+        throw new Error(`approvals.mcp.agents.${agentName}: too many MCP servers (max 64)`)
+      }
+      const servers: string[] = []
+      const seen = new Set<string>()
+      rawServers.forEach((value, index) => {
+        if (typeof value !== 'string' || !MCP_SERVER_NAME_RE.test(value)) {
+          throw new Error(
+            `approvals.mcp.agents.${agentName}[${index}]: must be an MCP server name matching [A-Za-z0-9][A-Za-z0-9._-]{0,63} (got ${JSON.stringify(value)})`,
+          )
+        }
+        if (seen.has(value)) {
+          throw new Error(
+            `approvals.mcp.agents.${agentName}[${index}]: duplicate server ${JSON.stringify(value)}`,
+          )
+        }
+        seen.add(value)
+        servers.push(value)
+      })
+      agents[agentName] = servers
+    }
+  }
+  return {
+    ...(brokerUrl !== undefined ? { broker_url: brokerUrl } : {}),
+    agents,
+  }
+}
+
 function parseApprovals(raw: unknown): ApprovalConfig {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     throw new Error('approvals: must be a mapping')
@@ -1527,6 +1614,7 @@ function parseApprovals(raw: unknown): ApprovalConfig {
     'prompt_timeout_seconds',
     'profiles',
     'agents',
+    'mcp',
   ])
   for (const key of Object.keys(r)) {
     if (!allowed.has(key)) {
@@ -1609,6 +1697,7 @@ function parseApprovals(raw: unknown): ApprovalConfig {
   const promptTimeout = parseSeconds('prompt_timeout_seconds', 120)
   const profiles = parseApprovalRules('approvals.profiles', r.profiles)
   const agents = parseApprovalRules('approvals.agents', r.agents)
+  const mcp = r.mcp !== undefined ? parseApprovalMcp(r.mcp) : undefined
   const out: ApprovalConfig = {
     owners,
     broker_name: brokerName,
@@ -1619,6 +1708,7 @@ function parseApprovals(raw: unknown): ApprovalConfig {
     agents,
   }
   if (brokerUrl !== undefined) out.broker_url = brokerUrl
+  if (mcp !== undefined) out.mcp = mcp
   return out
 }
 
@@ -1713,6 +1803,19 @@ export function loadZooidConfig(
       if (!agent.matrix) {
         throw new Error(
           `approvals.broker_agents[${index}]: agent ${JSON.stringify(agentName)} is not matrix-bound`,
+        )
+      }
+    }
+    for (const agentName of Object.keys(cfg.approvals.mcp?.agents ?? {})) {
+      const agent = cfg.agents[agentName]
+      if (!agent) {
+        throw new Error(
+          `approvals.mcp.agents.${agentName}: unknown agent ${JSON.stringify(agentName)} (not declared in agents)`,
+        )
+      }
+      if (!agent.matrix) {
+        throw new Error(
+          `approvals.mcp.agents.${agentName}: agent ${JSON.stringify(agentName)} is not matrix-bound`,
         )
       }
     }

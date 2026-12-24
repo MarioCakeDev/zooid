@@ -71,11 +71,11 @@ async function readJsonBody(
 }
 
 /**
- * Internal authenticated HTTP API for the SSH broker. The service credential
- * authenticates the broker; the request carries the per-session bearer token
- * the daemon injected into that ACP session. This endpoint only accepts
- * authorization requests — approvals are resolved exclusively by the owner's
- * Matrix reactions/replies in the transport.
+ * Internal authenticated HTTP API for the SSH and MCP brokers. The service
+ * credential authenticates the broker; the request carries the per-session
+ * bearer token the daemon injected into that ACP session. The API only accepts
+ * authorization / session-validation requests — approvals are resolved
+ * exclusively by the owner's Matrix reactions/replies in the transport.
  */
 export async function startApprovalApi(opts: ApprovalApiOptions): Promise<ApprovalApiHandle> {
   if (!opts.serviceCredential || opts.serviceCredential.length < 16) {
@@ -103,7 +103,9 @@ export async function startApprovalApi(opts: ApprovalApiOptions): Promise<Approv
       sendJson(res, 200, { status: 'ok', service: 'approval-gate' })
       return
     }
-    if (url.pathname !== '/v1/approvals/authorize') {
+    const isAuthorize = url.pathname === '/v1/approvals/authorize'
+    const isSessionValidate = url.pathname === '/v1/approvals/session/validate'
+    if (!isAuthorize && !isSessionValidate) {
       sendJson(res, 404, { error: 'not found' })
       return
     }
@@ -117,11 +119,35 @@ export async function startApprovalApi(opts: ApprovalApiOptions): Promise<Approv
     }
     const body = await readJsonBody(req, maxBodyBytes)
     if (!body.ok) {
-      sendJson(res, body.status, { decision: 'deny', code: 'INVALID_REQUEST', reason: body.error })
+      sendJson(res, body.status, {
+        ok: false,
+        decision: 'deny',
+        code: 'INVALID_REQUEST',
+        reason: body.error,
+      })
       return
     }
     if (!body.value || typeof body.value !== 'object' || Array.isArray(body.value)) {
-      sendJson(res, 400, { decision: 'deny', code: 'INVALID_REQUEST', reason: 'body must be a JSON object' })
+      sendJson(res, 400, {
+        ok: false,
+        decision: 'deny',
+        code: 'INVALID_REQUEST',
+        reason: 'body must be a JSON object',
+      })
+      return
+    }
+    if (isSessionValidate) {
+      try {
+        const result = opts.gate.validateSession(body.value)
+        sendJson(res, 200, result)
+      } catch (err) {
+        console.error('[approval-api] gate session validation threw:', err)
+        sendJson(res, 200, {
+          ok: false,
+          code: 'GATE_ERROR',
+          reason: 'internal approval gate error',
+        })
+      }
       return
     }
     let decision

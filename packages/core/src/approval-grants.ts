@@ -1,14 +1,21 @@
 import type { ApprovalConfig, ApprovalGrant, SessionTokenBinding } from './approval-types.js'
 
 export interface GrantScope {
+  /** Grant namespace; absent means legacy/ssh. MCP grants are isolated from SSH. */
+  kind?: 'ssh' | 'mcp'
   roomId: string
   threadRoot: string
   agentName: string
+  /** SSH profile for ssh grants; MCP server name for mcp grants. */
   profile: string
+  /** MCP server name (kind='mcp') so grants are isolated per server. */
+  server?: string
 }
 
 export function grantScopeKey(scope: GrantScope): string {
-  return [scope.roomId, scope.threadRoot, scope.agentName, scope.profile].join('\u0000')
+  const kind = scope.kind ?? 'ssh'
+  const subject = kind === 'mcp' ? (scope.server ?? scope.profile) : scope.profile
+  return [kind, scope.roomId, scope.threadRoot, scope.agentName, subject].join('\u0000')
 }
 
 /**
@@ -33,20 +40,25 @@ export class GrantStore {
 
   create(input: {
     id: string
+    kind?: 'ssh' | 'mcp'
     roomId: string
     threadRoot: string
     agentName: string
     profile: string
+    server?: string
     ttlMs: number
     now?: number
   }): ApprovalGrant {
     this.purgeExpired()
     const now = input.now ?? this.now()
+    const kind = input.kind ?? 'ssh'
     const scope: GrantScope = {
+      kind,
       roomId: input.roomId,
       threadRoot: input.threadRoot,
       agentName: input.agentName,
       profile: input.profile,
+      ...(input.server !== undefined ? { server: input.server } : {}),
     }
     const key = grantScopeKey(scope)
     const previous = this.grants.get(key)
@@ -56,10 +68,12 @@ export class GrantStore {
     }
     const grant: ApprovalGrant = {
       id: input.id,
+      kind,
       roomId: input.roomId,
       threadRoot: input.threadRoot,
       agentName: input.agentName,
       profile: input.profile,
+      ...(input.server !== undefined ? { server: input.server } : {}),
       createdAt: now,
       expiresAt: now + input.ttlMs,
     }
@@ -170,6 +184,8 @@ export class SessionTokenStore {
       roomId: input.roomId,
       threadRoot: input.threadRoot,
       sessionKey: input.sessionKey,
+      ...(input.sshBroker !== undefined ? { sshBroker: input.sshBroker } : {}),
+      ...(input.mcpServers !== undefined ? { mcpServers: [...input.mcpServers] } : {}),
       expiresAt,
     })
     return tok
@@ -179,7 +195,11 @@ export class SessionTokenStore {
     if (typeof candidate !== 'string' || candidate.length < 8) return undefined
     this.purgeExpired()
     const binding = this.tokens.get(candidate)
-    return binding ? { ...binding } : undefined
+    if (!binding) return undefined
+    return {
+      ...binding,
+      ...(binding.mcpServers !== undefined ? { mcpServers: [...binding.mcpServers] } : {}),
+    }
   }
 
   revoke(candidate: string): boolean {
@@ -217,5 +237,15 @@ export function resolveApprovalConfig(input: Partial<ApprovalConfig> | undefined
     prompt_timeout_seconds: input?.prompt_timeout_seconds ?? 120,
     profiles: input?.profiles ?? {},
     agents: input?.agents ?? {},
+    ...(input?.mcp !== undefined
+      ? {
+          mcp: {
+            ...(input.mcp.broker_url !== undefined ? { broker_url: input.mcp.broker_url } : {}),
+            agents: Object.fromEntries(
+              Object.entries(input.mcp.agents ?? {}).map(([name, servers]) => [name, [...servers]]),
+            ),
+          },
+        }
+      : {}),
   }
 }

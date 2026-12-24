@@ -64,6 +64,19 @@ describe('GrantStore', () => {
     expect(store.list().map((g) => g.id)).toEqual(['g3'])
   })
 
+  it('isolates MCP grants per server and from SSH grants with the same profile name', () => {
+    const store = new GrantStore(() => 1_000)
+    const base = { roomId: '!r:x', threadRoot: '$t', agentName: 'infra' }
+    store.create({ id: 'ssh-coolify', ...base, profile: 'coolify', kind: 'ssh', ttlMs: 900_000 })
+    store.create({ id: 'mcp-coolify', ...base, profile: 'coolify', server: 'coolify', kind: 'mcp', ttlMs: 900_000 })
+    store.create({ id: 'mcp-ha', ...base, profile: 'ha', server: 'ha', kind: 'mcp', ttlMs: 900_000 })
+    expect(store.find({ ...base, profile: 'coolify', kind: 'ssh' })?.id).toBe('ssh-coolify')
+    expect(store.find({ ...base, profile: 'coolify', server: 'coolify', kind: 'mcp' })?.id).toBe('mcp-coolify')
+    expect(store.find({ ...base, profile: 'ha', server: 'ha', kind: 'mcp' })?.id).toBe('mcp-ha')
+    expect(store.find({ ...base, profile: 'ha', server: 'unknown', kind: 'mcp' })).toBeUndefined()
+    expect(store.list()).toHaveLength(3)
+  })
+
   it('tracks the receipt event id per grant', () => {
     const store = new GrantStore(() => 1_000)
     const scope = { roomId: '!r:x', threadRoot: '$t', agentName: 'infra', profile: 'coolify' }

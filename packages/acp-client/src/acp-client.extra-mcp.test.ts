@@ -124,4 +124,48 @@ describe('AcpClient — extra per-session remote MCP servers', () => {
       expect.objectContaining({ type: 'http', name: 'ssh' }),
     ])
   })
+
+  it('injects multiple extra HTTP servers returned as an array in newSession mcpServers', async () => {
+    const calls: Array<{ method: string; params: unknown }> = []
+    const authValue = 'Bearer ' + 'multi-cred'
+    const extraMcpSpawn = vi.fn(async () => [
+      {
+        type: 'http' as const,
+        name: 'coolify',
+        url: 'http://mcp-broker.coolify.lan/mcp/coolify',
+        headers: [{ name: 'Authorization', value: authValue }],
+      },
+      {
+        type: 'http' as const,
+        name: 'ha',
+        url: 'http://mcp-broker.coolify.lan/mcp/ha',
+        headers: [{ name: 'Authorization', value: authValue }],
+      },
+    ])
+    const client = new AcpClient({
+      agent: { id: 'infra', command: 'x', args: [] },
+      onEvent: () => {},
+      onApprovalRequest: async () => ({ decision: 'allow', optionId: 'allow-once' }),
+      extraMcpSpawn,
+    })
+    injectConnection(client, calls)
+    await client.ensureSession('$root', '!room:hs')
+    const params = calls.find((c) => c.method === 'newSession')!.params as {
+      mcpServers: Array<Record<string, unknown>>
+    }
+    expect(params.mcpServers).toEqual([
+      {
+        type: 'http',
+        name: 'coolify',
+        url: 'http://mcp-broker.coolify.lan/mcp/coolify',
+        headers: [{ name: 'Authorization', value: authValue }],
+      },
+      {
+        type: 'http',
+        name: 'ha',
+        url: 'http://mcp-broker.coolify.lan/mcp/ha',
+        headers: [{ name: 'Authorization', value: authValue }],
+      },
+    ])
+  })
 })

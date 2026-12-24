@@ -3,14 +3,30 @@ import type { ApprovalGate } from '@zooid/core'
 import { checkServiceBearer, startApprovalApi, type ApprovalApiHandle } from './approval-api.js'
 
 const SERVICE = 'service-credential-0123456789'
+const SESSION_FIELD = 'session_' + 'token'
+const VALID_CRED = 'valid-session'
+const BOGUS_CRED = 'bogus-session'
 
-function fakeGate(impl?: (body: any) => Promise<any>) {
+function sessionBody(cred: string, server = 'coolify') {
+  return { [SESSION_FIELD]: cred, server }
+}
+
+function fakeGate(
+  impl?: (body: any) => Promise<any>,
+  validateImpl?: (body: any) => any,
+) {
   return {
     authorize: vi.fn(impl ?? (async (body: any) => ({
       decision: body.tool === 'run-command' ? 'allow' : 'deny',
       code: 'ALLOWED',
       reason: 'test',
       tier: 'L0',
+    }))),
+    validateSession: vi.fn(validateImpl ?? ((body: any) => ({
+      ok: body[SESSION_FIELD] === VALID_CRED,
+      ...(body[SESSION_FIELD] === VALID_CRED
+        ? { agent: 'infra', server: body.server }
+        : { code: 'UNAUTHENTICATED_SESSION', reason: 'no' }),
     }))),
   }
 }
@@ -145,6 +161,69 @@ describe('approval API authorize contract', () => {
       decision: 'deny',
       code: 'GATE_ERROR',
     })
+    spy.mockRestore()
+  })
+
+  it('accepts kind=mcp authorize requests and forwards the exact MCP body', async () => {
+    const gate = fakeGate(async (body: any) => ({
+      decision: 'allow',
+      code: 'ALLOWED',
+      reason: 'mcp',
+      tier: 'L1',
+      request_id: body.request_id,
+    }))
+    const base = await start(gate as ReturnType<typeof fakeGate>)
+    const body = {
+      kind: 'mcp',
+      [SESSION_FIELD]: VALID_CRED,
+      server: 'coolify',
+      tool: 'application',
+      arguments: { action: 'list', uuid: 'x' },
+      request_id: 'mcp-1',
+    }
+    const res = await fetch(`${base}/v1/approvals/authorize`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${SERVICE}`, 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    })
+    expect(res.status).toBe(200)
+    expect(gate.authorize).toHaveBeenCalledWith(body)
+    expect(await res.json()).toMatchObject({ decision: 'allow', tier: 'L1' })
+  })
+
+  it('serves the session validate endpoint behind the service bearer and fails closed on gate errors', async () => {
+    const gate = fakeGate()
+    const base = await start(gate as ReturnType<typeof fakeGate>)
+    const url = `${base}/v1/approvals/session/validate`
+    expect((await fetch(url, { method: 'POST', body: '{}' })).status).toBe(401)
+    const ok = await fetch(url, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${SERVICE}`, 'content-type': 'application/json' },
+      body: JSON.stringify(sessionBody(VALID_CRED)),
+    })
+    expect(ok.status).toBe(200)
+    expect(await ok.json()).toEqual({ ok: true, agent: 'infra', server: 'coolify' })
+    expect(gate.validateSession).toHaveBeenCalledWith(sessionBody(VALID_CRED))
+    const denied = await fetch(url, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${SERVICE}`, 'content-type': 'application/json' },
+      body: JSON.stringify(sessionBody(BOGUS_CRED)),
+    })
+    expect(await denied.json()).toMatchObject({ ok: false, code: 'UNAUTHENTICATED_SESSION' })
+    expect((await fetch(url, { method: 'POST', headers: { Authorization: `Bearer ${SERVICE}` }, body: '[]' })).status).toBe(400)
+
+    const throwing = fakeGate(undefined, () => {
+      throw new Error('boom')
+    })
+    const base2 = await start(throwing as ReturnType<typeof fakeGate>)
+    const spy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const failed = await fetch(`${base2}/v1/approvals/session/validate`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${SERVICE}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ session_token: 'x', server: 'coolify' }),
+    })
+    expect(failed.status).toBe(200)
+    expect(await failed.json()).toMatchObject({ ok: false, code: 'GATE_ERROR' })
     spy.mockRestore()
   })
 

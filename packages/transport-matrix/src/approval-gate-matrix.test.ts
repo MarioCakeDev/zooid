@@ -5,6 +5,7 @@ import { createMatrixTransport } from './transport.js'
 import {
   formatPromptBlocks,
   grantReceiptText,
+  grantRevokedText,
   hardDenyText,
   outcomeText,
 } from './approval-gate-matrix.js'
@@ -452,5 +453,209 @@ describe('Matrix approval-gate controller — L2 / unknown / hard deny', () => {
     expect(denied.content.body).toContain('deny:rm-root')
     expect(denied.content.body).toContain('rm -rf /')
     expect(audit.at(-1)).toMatchObject({ decision: 'deny', source: 'hard-deny' })
+  })
+})
+
+describe('MCP approval-gate prompt/outcome rendering', () => {
+  const baseMcp = {
+    id: 'mcp-p1',
+    kind: 'mcp' as const,
+    tier: 'L1' as const,
+    tool: 'application',
+    brokerName: 'mcp',
+    server: 'coolify',
+    arguments: { action: 'update', uuid: 'app-123', nested: { b: 2, a: 1 } },
+    agentName: 'infra',
+    roomId: ROOM,
+    threadRoot: THREAD,
+    action: 'coolify.application',
+    rule: 'L1:mcp:coolify.application.update',
+    reason: 'reversible MCP mutation',
+    grantTtlMs: 900_000,
+    expiresAt: Date.parse('2026-12-23T18:42:00Z'),
+  }
+
+  it('renders MCP L1 with server.tool header, pretty JSON arguments, and L1 reactions', () => {
+    const { body, formattedBody } = formatPromptBlocks(baseMcp)
+    expect(body).toContain('🔐 infra wants to run: coolify.application')
+    expect(body).toContain('MCP arguments:')
+    expect(body).toContain('{\n  "action": "update",')
+    expect(body).toContain('"uuid": "app-123"')
+    expect(body).toContain('👍 allow once')
+    expect(body).toContain('🔁 allow L1 MCP tools on coolify for 15 min (this thread)')
+    expect(body).toContain('👎 deny')
+    expect(formattedBody).toContain('&quot;action&quot;: &quot;update&quot;')
+    expect(formattedBody).not.toContain('<script>')
+  })
+
+  it('renders MCP L2 with 🔥 one-shot and unknown with 👍/👎, always including args', () => {
+    const l2 = formatPromptBlocks({
+      ...baseMcp,
+      tier: 'L2',
+      arguments: { action: 'delete', uuid: 'app-1' },
+    })
+    expect(l2.body).toContain('DESTRUCTIVE — infra wants to run: coolify.application')
+    expect(l2.body).toContain('"action": "delete"')
+    expect(l2.body).toContain('🔥 approve this MCP call once · 👎 deny')
+    expect(l2.body).not.toContain('🔁')
+    expect(l2.body).not.toContain('👍')
+
+    const unknown = formatPromptBlocks({
+      ...baseMcp,
+      tier: 'unknown',
+      tool: 'mystery_tool',
+      arguments: { foo: 'bar' },
+    })
+    expect(unknown.body).toContain('Unclassified MCP call — infra wants to run: coolify.mystery_tool')
+    expect(unknown.body).toContain('"foo": "bar"')
+    expect(unknown.body).toContain('👍 allow once · 👎 deny')
+    expect(unknown.body).not.toContain('🔁')
+    expect(unknown.body).not.toContain('🔥')
+  })
+
+  it('bounds oversized rendered arguments with an explicit truncation marker', () => {
+    const many: Record<string, string> = {}
+    for (let i = 0; i < 1500; i++) many[`key_${i}`] = 'value'
+    const { body } = formatPromptBlocks({ ...baseMcp, arguments: many })
+    expect(body).toContain('characters omitted]')
+    expect(body.length).toBeLessThan(30_000)
+  })
+
+  it('renders MCP outcomes, grant receipts/revocations and hard-deny statements', () => {
+    const allowed = outcomeText({ request: baseMcp, outcome: 'allow-once' })
+    expect(allowed).toContain('Approved once — coolify.application on MCP server coolify')
+    expect(allowed).toContain('"action": "update"')
+    expect(outcomeText({ request: baseMcp, outcome: 'deny' })).toContain('Denied — coolify.application')
+    expect(outcomeText({ request: baseMcp, outcome: 'timeout' })).toContain('timed out')
+    const l2Allowed = outcomeText({
+      request: { ...baseMcp, tier: 'L2', arguments: { action: 'delete' } },
+      outcome: 'allow-once',
+    })
+    expect(l2Allowed).toContain('🔥 Approved once — coolify.application')
+
+    const now = 1_000_000
+    const mcpGrant = {
+      id: 'mcpabcdef12345678',
+      kind: 'mcp' as const,
+      roomId: ROOM,
+      threadRoot: THREAD,
+      agentName: 'infra',
+      profile: 'coolify',
+      server: 'coolify',
+      createdAt: now,
+      expiresAt: now + 900_000,
+    }
+    const receipt = grantReceiptText(mcpGrant)
+    expect(receipt).toContain('Granted: L1 MCP tools on coolify')
+    expect(receipt).toContain('React 🛑')
+    expect(receipt).toContain('reply `revoke`')
+    expect(grantRevokedText(mcpGrant)).toContain('Revoked: L1 MCP tools on coolify')
+    const hard = hardDenyText(
+      { ...baseMcp, tool: 'system', arguments: { action: 'disable_api' } },
+      {
+        tier: 'L2',
+        decision: 'deny',
+        rule: 'deny:mcp:coolify.system.disable_api',
+        reason: 'would lock out the workforce',
+        denied: true,
+        unclassified: false,
+      },
+    )
+    expect(hard).toContain('Denied by policy (deny:mcp:coolify.system.disable_api): coolify.system')
+    expect(hard).toContain('"action": "disable_api"')
+    expect(hard).toContain('would lock out the workforce')
+  })
+})
+
+describe('Matrix approval-gate controller — MCP prompts/reactions/grants', () => {
+  function mcpCall(cred: string, overrides: Record<string, unknown> = {}) {
+    return {
+      kind: 'mcp',
+      ['session_' + 'token']: cred,
+      server: 'coolify',
+      tool: 'application',
+      arguments: { action: 'update', uuid: 'app-1' },
+      request_id: 'mcp-req-1',
+      ...overrides,
+    }
+  }
+
+  it('posts MCP prompt + reactions, resolves only owner 👍 once, and includes args in outcome', async () => {
+    const made = makeGate({ mcp: { agents: { infra: ['coolify'] } } })
+    const gate = made.gate
+    const cred = made.token
+    const { calls, postEvent } = makeTransport(gate)
+    const pending = gate.authorize(mcpCall(cred))
+    const promptCall = await waitForCall(calls.messages, (c) => c.content.body.startsWith('🔐'))
+    expect(promptCall.content.body).toContain('infra wants to run: coolify.application')
+    expect(promptCall.content.body).toContain('"action": "update"')
+    await vi.waitFor(() => {
+      expect(calls.custom.map((c) => c.content['m.relates_to'].key)).toEqual(['👍', '🔁', '👎'])
+    })
+    await react(postEvent, '$msg-1', '👍', AGENT_MXID)
+    await react(postEvent, '$msg-1', '👍', OWNER)
+    const res = await pending
+    expect(res).toMatchObject({ decision: 'allow', tier: 'L1' })
+    await vi.waitFor(() => {
+      const outcome = calls.messages.find((c) => c.content.body.includes('Approved once — coolify.application'))
+      expect(outcome?.content.body).toContain('"uuid": "app-1"')
+    })
+  })
+
+  it('L2 MCP prompt uses 🔥/👎 and ignores 👍', async () => {
+    const made = makeGate({ mcp: { agents: { infra: ['coolify'] } } })
+    const gate = made.gate
+    const cred = made.token
+    const { calls, postEvent } = makeTransport(gate)
+    const pending = gate.authorize(
+      mcpCall(cred, {
+        tool: 'application',
+        arguments: { action: 'delete', uuid: 'app-1' },
+        request_id: 'mcp-l2',
+      }),
+    )
+    const promptCall = await waitForCall(calls.messages, (c) => c.content.body.includes('DESTRUCTIVE'))
+    expect(promptCall.content.body).toContain('"action": "delete"')
+    await vi.waitFor(() => {
+      expect(calls.custom.map((c) => c.content['m.relates_to'].key)).toEqual(['🔥', '👎'])
+    })
+    await react(postEvent, '$msg-1', '👍', OWNER)
+    await react(postEvent, '$msg-1', '🔥', OWNER)
+    const res = await pending
+    expect(res).toMatchObject({ decision: 'allow', tier: 'L2' })
+    await vi.waitFor(() => {
+      expect(calls.messages.some((c) => c.content.body.includes('🔥 Approved once — coolify.application'))).toBe(true)
+    })
+  })
+
+  it('MCP L1 🔁 creates a grant with receipt and 🛑 revokes it', async () => {
+    const made = makeGate({ mcp: { agents: { infra: ['coolify'] } } })
+    const gate = made.gate
+    const cred = made.token
+    const { calls, postEvent } = makeTransport(gate)
+    const first = gate.authorize(mcpCall(cred))
+    await waitForCall(calls.messages, (c) => c.content.body.startsWith('🔐'))
+    await vi.waitFor(() => {
+      expect(calls.custom.map((c) => c.content['m.relates_to'].key)).toEqual(['👍', '🔁', '👎'])
+    })
+    await react(postEvent, '$msg-1', '🔁', OWNER)
+    const res = await first
+    expect(res).toMatchObject({ decision: 'allow', tier: 'L1' })
+    expect(res.grant_id).toBeTruthy()
+    const receipt = await waitForCall(calls.messages, (c) => c.content.body.startsWith('🟢 Granted: L1 MCP tools on coolify'))
+    expect(receipt.content.body).toContain('🛑')
+    const receiptId = `$msg-${calls.messages.indexOf(receipt) + 1}`
+
+    // Next L1 call on the same server auto-allows without a new prompt.
+    const messagesBefore = calls.messages.length
+    const second = await gate.authorize(mcpCall(cred, { request_id: 'mcp-req-2' }))
+    expect(second).toMatchObject({ decision: 'allow', tier: 'L1', grant_id: res.grant_id })
+    expect(calls.messages.length).toBe(messagesBefore)
+
+    await react(postEvent, receiptId, '🛑', OWNER)
+    await vi.waitFor(() => {
+      expect(calls.messages.some((c) => c.content.body.startsWith('🛑 Revoked: L1 MCP tools on coolify'))).toBe(true)
+    })
+    expect(gate.grants.list()).toEqual([])
   })
 })

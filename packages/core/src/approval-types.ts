@@ -25,6 +25,19 @@ export interface ApprovalPolicyRuleConfig {
  */
 export const APPROVAL_PROMPT_ACTION_LIMIT_CHARS = 40_000
 
+export interface ApprovalMcpConfig {
+  /**
+   * Base URL of the LAN-only mcp-broker, e.g. `http://mcp-broker.coolify.lan`.
+   * Per-server endpoints are derived as `<broker_url>/mcp/<server>`.
+   */
+  broker_url?: string
+  /**
+   * Per-agent allowlist of MCP server names injected into the agent's ACP
+   * session. Only listed agents get a session token and remote MCP specs.
+   */
+  agents: Record<string, string[]>
+}
+
 export interface ApprovalConfig {
   /** Matrix MXIDs allowed to resolve prompts and revoke grants. */
   owners: string[]
@@ -44,6 +57,8 @@ export interface ApprovalConfig {
   prompt_timeout_seconds: number
   profiles: Record<string, ApprovalPolicyRuleConfig>
   agents: Record<string, ApprovalPolicyRuleConfig>
+  /** Phase 2 per-agent MCP broker injection (absent/empty = disabled). */
+  mcp?: ApprovalMcpConfig
 }
 
 export type ShellClassificationDecision = 'auto-allow' | 'prompt' | 'deny'
@@ -66,15 +81,24 @@ export interface SessionTokenBinding {
   roomId: string
   threadRoot: string
   sessionKey: string
+  /** False when the daemon minted this token only for MCP broker injection. */
+  sshBroker?: boolean
+  /** MCP servers this token is scoped to (defense in depth with config allowlist). */
+  mcpServers?: string[]
   expiresAt?: number
 }
 
 export interface ApprovalGrant {
   id: string
+  /** Gate kind; absent means legacy/ssh. */
+  kind?: 'ssh' | 'mcp'
   roomId: string
   threadRoot: string
   agentName: string
+  /** SSH profile for ssh grants; MCP server name for mcp grants. */
   profile: string
+  /** MCP upstream server name for kind='mcp'. */
+  server?: string
   createdAt: number
   expiresAt: number
   receiptEventId?: string
@@ -84,16 +108,22 @@ export type GatePromptAnswer = 'allow-once' | 'grant' | 'deny' | 'timeout'
 
 export interface ApprovalPromptRequest {
   id: string
+  kind?: 'ssh' | 'mcp'
   tier: Exclude<ApprovalTier, 'L0'>
   tool: string
-  /** Tool namespace shown to the owner, e.g. `ssh`. */
+  /** Tool namespace shown to the owner, e.g. `ssh` (or `mcp` for MCP). */
   brokerName: string
-  profile: string
+  /** SSH profile (ssh kind only). */
+  profile?: string
+  /** MCP upstream server name (mcp kind only). */
+  server?: string
+  /** Exact MCP call arguments (mcp kind only). */
+  arguments?: Record<string, unknown>
   agentName: string
   roomId: string
   threadRoot: string
   command?: string
-  /** Human description of the guarded action (command or sftp operation). */
+  /** Human description of the guarded action (command, sftp or MCP call). */
   action: string
   rule: string
   reason: string
@@ -148,7 +178,9 @@ export interface ApprovalGrantAuditRecord {
   ts: string
   action: 'created' | 'revoked'
   grant_id: string
+  kind?: 'ssh' | 'mcp'
   profile: string
+  server?: string
   agent?: string
   room_id?: string
   thread_root?: string
@@ -163,11 +195,19 @@ export interface ApprovalAuditRecord {
   decision: 'allow' | 'deny'
   code: string
   source: ApprovalDecisionSource
+  kind?: 'ssh' | 'mcp'
   tier?: ApprovalTier
   rule?: string
   reason?: string
   tool: string
-  profile: string
+  /** SSH profile; absent for MCP records (use server). */
+  profile?: string
+  /** MCP upstream server name. */
+  server?: string
+  /** Bounded pretty-printed MCP arguments. */
+  args?: string
+  /** SHA-256 of canonical MCP arguments JSON. */
+  args_sha256?: string
   agent?: string
   room_id?: string
   thread_root?: string
@@ -179,9 +219,13 @@ export interface ApprovalAuditRecord {
   duration_ms: number
 }
 
-/** Body posted by the broker to `POST /v1/approvals/authorize`. */
+/** Body posted by a broker to `POST /v1/approvals/authorize`. */
 export interface AuthorizeRequest {
+  /** Absent or 'ssh' keeps the Phase 1 SSH contract; 'mcp' selects MCP. */
+  kind?: unknown
   session_token?: unknown
+  request_id?: unknown
+  // SSH fields
   tool?: unknown
   profile?: unknown
   command?: unknown
@@ -192,7 +236,9 @@ export interface AuthorizeRequest {
   mode?: unknown
   session_name?: unknown
   session_type?: unknown
-  request_id?: unknown
+  // MCP fields
+  server?: unknown
+  arguments?: unknown
 }
 
 export interface GateDecision {
@@ -205,4 +251,12 @@ export interface GateDecision {
   request_id?: string
   grant_id?: string
   grant_expires_at?: string
+}
+
+export interface SessionValidationResult {
+  ok: boolean
+  code?: string
+  reason?: string
+  agent?: string
+  server?: string
 }
