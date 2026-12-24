@@ -376,6 +376,7 @@ export const MCP_POLICY: Record<string, McpServerPolicy> = {
     app_image_delete_default_profile_picture: tool('L2'),
   },
   homelable: {
+    list_nodes: tool('L0'),
     list_node_summaries: tool('L0'),
     get_node: tool('L0'),
     get_canvas: tool('L0'),

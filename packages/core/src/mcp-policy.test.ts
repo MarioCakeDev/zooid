@@ -36,6 +36,7 @@ describe('MCP policy — curated L0 read-only allowlist', () => {
     ['pocketid', 'oidc_client_get', {}],
     ['pocketid', 'audit_log_list_all', {}],
     ['pocketid', 'health_check', {}],
+    ['homelable', 'list_nodes', {}],
     ['homelable', 'list_node_summaries', {}],
     ['homelable', 'get_node', { id: 1 }],
     ['homelable', 'search_documentation', { q: 'pve' }],
