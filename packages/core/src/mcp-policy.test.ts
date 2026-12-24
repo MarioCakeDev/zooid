@@ -206,6 +206,8 @@ describe('MCP policy — fail closed on unknown/unparseable/sensitive arguments'
       ['coolify', 'get_database', { uuid: 'x', reveal: true }],
       ['coolify', 'get_service', { uuid: 'x', reveal: true }],
       ['coolify', 'env_vars', { action: 'list', uuid: 'x', reveal: true, key: 'K' }],
+      ['coolify', 'system', { action: 'list_resources', include_full: true, reveal: true }],
+      ['coolify', 'system', { action: 'health', reveal: true }],
     ] as const) {
       const result = classify(server, tool, { ...args })
       expect(result).toMatchObject({ tier: 'unknown', decision: 'prompt', unclassified: true })
@@ -261,6 +263,26 @@ describe('MCP argument validation, canonicalization and bounds', () => {
     const cyclic: Record<string, unknown> = {}
     cyclic.self = cyclic
     expect(validateMcpArguments(cyclic)).toMatchObject({ ok: false, code: 'INVALID_ARGUMENTS' })
+  })
+
+  it('rejects prototype-polluting __proto__ keys before canonicalization/classification', () => {
+    const payload = JSON.parse('{"__proto__":{"action":"list_containers"}}') as Record<string, unknown>
+    const result = validateMcpArguments(payload)
+    expect(result).toMatchObject({ ok: false, code: 'INVALID_ARGUMENTS' })
+    if (!result.ok) expect(result.reason).toMatch(/__proto__/)
+    // A direct policy check with __proto__ cannot inherit an action or auto-allow L0.
+    const classification = classify('coolify', 'service', payload)
+    expect(classification).toMatchObject({
+      tier: 'unknown',
+      decision: 'prompt',
+      unclassified: true,
+    })
+    expect(classify('coolify', 'service', { action: '__proto__' })).toMatchObject({
+      tier: 'unknown',
+      decision: 'prompt',
+      unclassified: true,
+    })
+    expect(({} as Record<string, unknown>).action).toBeUndefined()
   })
 
   it('rejects oversized raw or prettified arguments fail-closed', () => {

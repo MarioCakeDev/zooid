@@ -93,6 +93,50 @@ describe('startDaemon — matrix client (pull) mode', () => {
     await handle.stop()
   })
 
+  it('validates the MCP_BROKER_URL env override with the shared strict URL rules', async () => {
+    const yamlPath = join(dir, 'zooid-approvals-mcp.yaml')
+    writeFileSync(
+      yamlPath,
+      [
+        'runtime: local',
+        'workstation: laptop',
+        'transports:',
+        '  matrix:',
+        '    homeserver: https://zoon.eco',
+        '    mode: client',
+        '    as_token: test-as-token',
+        '    hs_token: test-hs-token',
+        'agents:',
+        '  docs:',
+        '    workdir: .',
+        '    acp: { preset: claude }',
+        '    matrix:',
+        '      transport: matrix',
+        "      rooms: ['#general']",
+        'approvals:',
+        '  owners: ["@owner:zoon.eco"]',
+        '  mcp:',
+        '    broker_url: http://mcp-broker.coolify.lan',
+        '    agents:',
+        '      docs: [coolify]',
+      ].join('\n'),
+    )
+    const prevMcpUrl = process.env.MCP_BROKER_URL
+    process.env.MCP_BROKER_URL = 'http' + '://' + 'user' + ':' + 'pass' + '@broker.example/?q=1'
+    try {
+      await expect(
+        startDaemon({
+          configPath: yamlPath,
+          installSignalHandlers: false,
+          fetch: pullFetchStub(),
+        }),
+      ).rejects.toThrow(/MCP broker URL: must not contain userinfo/)
+    } finally {
+      if (prevMcpUrl === undefined) delete process.env.MCP_BROKER_URL
+      else process.env.MCP_BROKER_URL = prevMcpUrl
+    }
+  })
+
   it('preserves approvals through CLI flag merge and starts the approval gate API', async () => {
     const yamlPath = join(dir, 'zooid-approvals.yaml')
     writeFileSync(

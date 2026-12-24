@@ -195,12 +195,15 @@ export const MCP_POLICY: Record<string, McpServerPolicy> = {
       delete: L2,
       backup_delete: L2,
     }),
-    system: actions({
-      health: L0,
-      list_resources: L0,
-      enable_api: L1,
-      disable_api: DENY_DISABLE_API,
-    }),
+    system: actions(
+      {
+        health: L0,
+        list_resources: L0,
+        enable_api: L1,
+        disable_api: DENY_DISABLE_API,
+      },
+      { escalateIfTrue: ['reveal'] },
+    ),
     tags: actions({ list: L0, attach: L1, detach: L1 }),
     teams: actions({
       list: L0,
@@ -486,8 +489,15 @@ function canonicalizeValue(value: unknown, depth: number, seen: Set<object>): un
       return obj.map((item) => canonicalizeValue(item, depth + 1, seen))
     }
     if (!isPlainObject(obj)) throw new Error('MCP arguments contain a non-plain object')
-    const out: Record<string, unknown> = {}
+    const proto = Object.getPrototypeOf(obj)
+    if (proto !== Object.prototype && proto !== null) {
+      throw new Error('MCP arguments contain a non-plain object')
+    }
+    const out: Record<string, unknown> = Object.create(null)
     for (const key of Object.keys(obj).sort()) {
+      if (key === '__proto__') {
+        throw new Error('MCP arguments contain the forbidden "__proto__" key')
+      }
       const v = (obj as Record<string, unknown>)[key]
       if (v === undefined) throw new Error(`MCP arguments contain undefined at key "${key}"`)
       out[key] = canonicalizeValue(v, depth + 1, seen)
@@ -681,7 +691,7 @@ export function classifyMcpAction(input: {
   if (!isPlainObject(input.arguments)) {
     return result('unknown', 'prompt', 'unknown:mcp:arguments', 'MCP arguments must be a JSON object')
   }
-  const serverPolicy = MCP_POLICY[server]
+  const serverPolicy = Object.hasOwn(MCP_POLICY, server) ? MCP_POLICY[server] : undefined
   if (!serverPolicy) {
     return result(
       'unknown',
@@ -690,7 +700,7 @@ export function classifyMcpAction(input: {
       `MCP server "${server}" has no explicit policy table; owner approval is required once (no grant)`,
     )
   }
-  const toolPolicy = serverPolicy[toolName]
+  const toolPolicy = Object.hasOwn(serverPolicy, toolName) ? serverPolicy[toolName] : undefined
   if (!toolPolicy) {
     return result(
       'unknown',
@@ -700,7 +710,7 @@ export function classifyMcpAction(input: {
     )
   }
   for (const flag of toolPolicy.escalateIfTrue ?? []) {
-    if (input.arguments[flag] === true) {
+    if (Object.hasOwn(input.arguments, flag) && input.arguments[flag] === true) {
       return result(
         'unknown',
         'prompt',
@@ -710,7 +720,7 @@ export function classifyMcpAction(input: {
     }
   }
   if (toolPolicy.actions) {
-    const action = input.arguments.action
+    const action = Object.hasOwn(input.arguments, 'action') ? input.arguments.action : undefined
     if (typeof action !== 'string' || action.length === 0) {
       return result(
         'unknown',
@@ -719,7 +729,7 @@ export function classifyMcpAction(input: {
         `${server}.${toolName} requires an explicit action; missing/unparseable action fails closed to one-shot approval`,
       )
     }
-    const entry = toolPolicy.actions[action]
+    const entry = Object.hasOwn(toolPolicy.actions, action) ? toolPolicy.actions[action] : undefined
     if (!entry) {
       return result(
         'unknown',

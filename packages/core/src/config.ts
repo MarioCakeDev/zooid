@@ -1516,6 +1516,30 @@ function parseApprovalRules(
 
 const MCP_SERVER_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/
 
+export function validateApprovalBrokerUrl(raw: unknown, field: string): string {
+  if (typeof raw !== 'string' || raw.trim().length === 0) {
+    throw new Error(`${field}: must be a non-empty URL`)
+  }
+  const url = raw.trim()
+  let parsed: URL
+  try {
+    parsed = new URL(url)
+  } catch {
+    throw new Error(`${field}: invalid URL`)
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error(`${field}: must use http:// or https://`)
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error(`${field}: must not contain userinfo`)
+  }
+  if (parsed.search || parsed.hash) {
+    throw new Error(`${field}: must not contain a query string or fragment`)
+  }
+  if (!parsed.hostname) throw new Error(`${field}: invalid URL`)
+  return url
+}
+
 function parseApprovalMcp(raw: unknown): ApprovalMcpConfig {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     throw new Error('approvals.mcp: must be a mapping')
@@ -1529,29 +1553,10 @@ function parseApprovalMcp(raw: unknown): ApprovalMcpConfig {
       )
     }
   }
-  let brokerUrl: string | undefined
-  if (r.broker_url !== undefined) {
-    if (typeof r.broker_url !== 'string' || r.broker_url.trim().length === 0) {
-      throw new Error('approvals.mcp.broker_url: must be a non-empty URL')
-    }
-    const rawUrl = r.broker_url.trim()
-    let parsed: URL
-    try {
-      parsed = new URL(rawUrl)
-    } catch {
-      throw new Error(`approvals.mcp.broker_url: invalid URL ${JSON.stringify(rawUrl)}`)
-    }
-    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-      throw new Error('approvals.mcp.broker_url: must use http:// or https://')
-    }
-    if (parsed.username || parsed.password) {
-      throw new Error('approvals.mcp.broker_url: must not contain userinfo')
-    }
-    if (parsed.search || parsed.hash) {
-      throw new Error('approvals.mcp.broker_url: must not contain a query string or fragment')
-    }
-    brokerUrl = rawUrl
-  }
+  const brokerUrl =
+    r.broker_url !== undefined
+      ? validateApprovalBrokerUrl(r.broker_url, 'approvals.mcp.broker_url')
+      : undefined
   const agents: Record<string, string[]> = {}
   if (r.agents !== undefined) {
     if (!r.agents || typeof r.agents !== 'object' || Array.isArray(r.agents)) {

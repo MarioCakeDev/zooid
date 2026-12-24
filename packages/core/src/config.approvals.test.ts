@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { loadZooidConfig } from './config.js'
+import { loadZooidConfig, validateApprovalBrokerUrl } from './config.js'
 
 function cfg(approvalsYaml: string): string {
   return `
@@ -155,6 +155,27 @@ approvals:
   it('accepts an empty approvals.mcp block as disabled injection', () => {
     const config = loadZooidConfig(cfg('approvals:\n  mcp: {}'))
     expect(config.approvals?.mcp).toEqual({ agents: {} })
+  })
+
+  it('validates broker URLs without echoing credentials/query strings', () => {
+    expect(validateApprovalBrokerUrl('http://mcp-broker.coolify.lan', 'x')).toBe(
+      'http://mcp-broker.coolify.lan',
+    )
+    for (const [bad, pattern] of [
+      ['not a url', /invalid URL/],
+      ['ftp://x', /must use http/],
+      ['http' + '://' + 'user' + ':' + 'pass' + '@x', /must not contain userinfo/],
+      ['https://x/?a=1', /must not contain a query string or fragment/],
+      ['https://x/#frag', /must not contain a query string or fragment/],
+    ] as const) {
+      expect(() => validateApprovalBrokerUrl(bad, 'field'), bad).toThrow(pattern)
+      try {
+        validateApprovalBrokerUrl(bad, 'field')
+      } catch (err) {
+        expect(String(err)).not.toContain('user:pass')
+        expect(String(err)).not.toContain('a=1')
+      }
+    }
   })
 
   it('rejects invalid approvals.mcp shapes and non-matrix/unknown agents', () => {

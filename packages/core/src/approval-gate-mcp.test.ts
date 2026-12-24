@@ -540,6 +540,14 @@ describe('ApprovalGate — MCP deny, L2, unknown, allowlist, validation, malform
       await gate.authorize(mcpReq(cred, { arguments: { value: Number.NaN } })),
     ).toMatchObject({ decision: 'deny', code: 'INVALID_ARGUMENTS' })
     expect(
+      await gate.authorize(
+        mcpReq(cred, {
+          tool: 'service',
+          arguments: JSON.parse('{"__proto__":{"action":"list_containers"}}'),
+        }),
+      ),
+    ).toMatchObject({ decision: 'deny', code: 'INVALID_ARGUMENTS' })
+    expect(
       await gate.authorize({ ...mcpReq(cred), kind: 'unknown-kind' }),
     ).toMatchObject({ decision: 'deny', code: 'INVALID_REQUEST' })
     expect(promptCalls).toBe(0)

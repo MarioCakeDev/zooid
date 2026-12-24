@@ -13,11 +13,12 @@ live in the zooid daemon (their config lives in `zooid.yaml`, owned by infra,
 not in an agent-writable workspace). The remote `ssh-broker` and `mcp-broker`
 services hold the upstream credentials and ask the daemon before every action.
 
-- Agent → broker: remote MCP endpoint injected per ACP session by the daemon
-  only for agents explicitly listed in `approvals.broker_agents`, authenticated
-  with a per-session opaque bearer token (`Authorization` header) minted by the
-  daemon and bound to `(agent, room, thread, sessionKey)`. Agents not on the
-  allowlist get no broker MCP server and no session token.
+- Agent → broker: remote MCP endpoints are injected per ACP session by the daemon
+  only for agents explicitly listed in `approvals.broker_agents` (SSH) or
+  `approvals.mcp.agents` (per-server MCP allowlist), authenticated with a
+  per-session opaque bearer token (`Authorization` header) minted by the daemon
+  and bound to `(agent, room, thread, sessionKey)`. Agents not on an allowlist
+  get no broker MCP server and no session token for it.
 - Broker → daemon: internal HTTP API authenticated with the broker **service**
   credential (`APPROVAL_GATE_SERVICE_TOKEN`) plus the agent's session token.
 - Only Matrix users in `approvals.owners` (or `transports.matrix.admins` when
@@ -84,10 +85,12 @@ resolve it (e.g. 👍 on an L2 prompt is ignored).
 
 MCP calls are classified from an **explicit per-server table** of reviewed tool
 names (plus explicit `action` enums for action-multiplexed tools). There are no
-broad regexes: a mutation can only become L0 by being listed. Unknown servers,
-tools, missing/invalid actions, `reveal: true` credential-read flags, invalid
-arguments, and anything unparseable fail closed to an **unclassified one-shot
-prompt** (👍 allow once / 👎 deny, never a grant).
+broad regexes: a mutation can only become L0 by being listed. Unknown servers or
+tools, missing/unlisted actions, and `reveal: true` credential-read flags fail
+closed to an **unclassified one-shot prompt** (👍 allow once / 👎 deny, never a
+grant). Malformed/unparseable argument objects and oversized arguments are
+**denied** (`INVALID_ARGUMENTS` / `ARGUMENTS_TOO_LONG`) before prompting, so
+the owner never approves hidden arguments.
 
 | Tier | Meaning | Examples (curated) | Gate decision |
 |---|---|---|---|
@@ -99,11 +102,12 @@ prompt** (👍 allow once / 👎 deny, never a grant).
 
 MCP Matrix prompts show the exact `server.tool` target in the header (e.g.
 `🔐 infra wants to run: coolify.application`), then the pretty-printed JSON
-arguments in a code block; outcomes/receipts/hard-deny texts also name
-`server.tool` and include the bounded arguments. L1 grants are scoped to
-`(room, thread, agent, server)` (not tool), TTL 15 min default, and are
-isolated from SSH grants even when a profile and server share a name. L2 and
-unknown calls are always one-shot.
+arguments in a code block. Allow-once outcomes and hard-deny statements include
+the bounded arguments; deny/timeout outcomes name `server.tool` and the MCP
+server (without echoing arguments), and grant receipts/revokes name the server
+and grant id. L1 grants are scoped to `(room, thread, agent, server)` (not
+tool), TTL 15 min default, and are isolated from SSH grants even when a profile
+and server share a name. L2 and unknown calls are always one-shot.
 
 Argument bounds: compact canonical JSON must be ≤ 32 KiB and pretty-printed
 display ≤ 16,000 characters; larger calls are denied `ARGUMENTS_TOO_LONG`

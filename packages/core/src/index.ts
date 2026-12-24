@@ -1,6 +1,7 @@
 export {
   loadZooidConfig,
   mergeCliFlags,
+  validateApprovalBrokerUrl,
   findTransport,
   findMatrixTransport,
   findHttpTransport,

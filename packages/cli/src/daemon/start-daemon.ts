@@ -16,6 +16,7 @@ import {
   loadZooidConfig,
   mergeCliFlags,
   resolveAgentRuntime,
+  validateApprovalBrokerUrl,
   type CliFlags,
   type TapEvent,
   type SessionLifecycleEvent,
@@ -182,16 +183,9 @@ export async function startDaemon(opts: StartDaemonOpts = {}): Promise<DaemonHan
         process.env.MCP_BROKER_URL?.trim() || mcpConfig.broker_url?.trim()
       const hasMcpAgents = Object.keys(mcpConfig.agents).length > 0
       if (mcpBrokerUrl) {
-        let parsed: URL
-        try {
-          parsed = new URL(mcpBrokerUrl)
-        } catch {
-          throw new Error(`MCP broker URL is not valid: ${JSON.stringify(mcpBrokerUrl)}`)
+        mcpBroker = {
+          url: validateApprovalBrokerUrl(mcpBrokerUrl, 'MCP broker URL'),
         }
-        if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-          throw new Error('MCP broker URL must use http:// or https://')
-        }
-        mcpBroker = { url: mcpBrokerUrl }
       } else if (hasMcpAgents) {
         throw new Error(
           'approvals.mcp: broker_url is required (or set MCP_BROKER_URL) when mcp.agents is configured',
