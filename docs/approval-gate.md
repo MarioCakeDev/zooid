@@ -98,7 +98,7 @@ the owner never approves hidden arguments.
 | **L1** | explicit reversible mutation | `coolify.application` action `update`/`create_*`, `deploy`, `control` start/restart; `ha.light__HassLightSet`, `intent__HassTurnOn`; `truenas.update_dataset`, `create_snapshot`; `pocketid.user_update`, `oidc_client_update`; `homelable.update_node`, `create_document`; `github.create_pull_request`, `add_issue_comment`; `crowdsec_add_decision` | Matrix prompt: 👍 once · 🔁 L1 grant (15 min) · 👎 deny |
 | **L2** | explicit destructive/high-impact | `coolify.application.delete`, `control.stop`, `service.delete`/`stop_application`, `stop_all_apps`, `scheduled_tasks.run_once`, `hetzner.create_server`; `ha.cover__HassOpenCover`, `lock__HassUnlock`; `truenas.delete_dataset`, `stop_app`, `rollback_snapshot`; `pocketid.user_delete`; `homelable.delete_node`; `github.delete_file`, `merge_pull_request`; `crowdsec_delete_decision` | Matrix prompt with 🔥 approve once · 👎 deny; never grant-covered |
 | **deny** | hard-deny list | `coolify.system` action `disable_api` | auto-reject + hard-deny statement, no prompt |
-| **unknown** | not explicitly listed / unparseable / reveal flag | any unreviewed tool/action or `reveal: true` read | one-shot 👍/👎 prompt, no grant |
+| **unknown** | not explicitly listed / missing or unlisted action / reveal flag | any unreviewed tool/action or `reveal: true` read | one-shot 👍/👎 prompt, no grant |
 
 MCP Matrix prompts show the exact `server.tool` target in the header (e.g.
 `🔐 infra wants to run: coolify.application`), then the pretty-printed JSON
