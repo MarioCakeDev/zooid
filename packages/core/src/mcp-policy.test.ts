@@ -95,11 +95,11 @@ describe('MCP policy — explicit L1 reversible mutations', () => {
     ['github', 'issue_write', {}],
     ['github', 'pull_request_review_write', {}],
     ['crowdsec', 'crowdsec_add_decision', { ip: '203.0.113.1' }],
-  ])('prompts %s.%s as L1', (server, tool, args) => {
+  ])('auto-allows %s.%s mutation as L1', (server, tool, args) => {
     const result = classify(server, tool, args)
     expect(result).toMatchObject({
       tier: 'L1',
-      decision: 'prompt',
+      decision: 'auto-allow',
       denied: false,
       unclassified: false,
     })
@@ -151,19 +151,19 @@ describe('MCP policy — explicit L2 destructive/high-impact', () => {
     expect(result.rule).toMatch(/^L2:mcp:/)
   })
 
-  it('hard-denies Coolify API disable', () => {
+  it('asks one-shot 🔥 for Coolify API disable', () => {
     const result = classify('coolify', 'system', { action: 'disable_api' })
     expect(result).toMatchObject({
       tier: 'L2',
-      decision: 'deny',
-      denied: true,
-      rule: 'deny:mcp:coolify.system.disable_api',
+      decision: 'prompt',
+      denied: false,
+      rule: 'L2:mcp:coolify.system.disable_api',
     })
   })
 })
 
-describe('MCP policy — fail closed on unknown/unparseable/sensitive arguments', () => {
-  it('unknown server/tool and unlisted actions prompt as unclassified one-shot', () => {
+describe('MCP policy — default allow for unknown/unparseable and ask for sensitive arguments', () => {
+  it('auto-allows unknown servers/tools/actions as unclassified', () => {
     for (const result of [
       classify('mystery', 'list', {}),
       classify('coolify', 'mystery_tool', {}),
@@ -176,7 +176,7 @@ describe('MCP policy — fail closed on unknown/unparseable/sensitive arguments'
     ]) {
       expect(result).toMatchObject({
         tier: 'unknown',
-        decision: 'prompt',
+        decision: 'auto-allow',
         denied: false,
         unclassified: true,
       })
@@ -184,7 +184,7 @@ describe('MCP policy — fail closed on unknown/unparseable/sensitive arguments'
     }
   })
 
-  it('never classifies a mutation-like name as L0 and requires valid JSON object args', () => {
+  it('never classifies a mutation-like name as L0 and auto-allows unknown args', () => {
     for (const tool of ['delete_application', 'remove_node', 'prune_snapshots', 'destroy_stack', 'reset_connection']) {
       const result = classify('coolify', tool, {})
       expect(result.tier).not.toBe('L0')
@@ -194,14 +194,14 @@ describe('MCP policy — fail closed on unknown/unparseable/sensitive arguments'
     for (const bad of [null, [], 'x', 1, { nested: { a: 1 } }]) {
       const result = classifyMcpAction({ server: 'coolify', tool: 'list_applications', arguments: bad })
       if (bad === null || Array.isArray(bad) || typeof bad !== 'object') {
-        expect(result).toMatchObject({ tier: 'unknown', decision: 'prompt', unclassified: true })
+        expect(result).toMatchObject({ tier: 'unknown', decision: 'auto-allow', unclassified: true })
       } else {
         expect(result.tier).toBe('L0')
       }
     }
   })
 
-  it('escalates credential-reveal read flags to unclassified one-shot prompts', () => {
+  it('escalates credential-reveal read flags to one-shot 🔥 asks', () => {
     for (const [server, tool, args] of [
       ['coolify', 'get_application', { uuid: 'x', reveal: true }],
       ['coolify', 'get_database', { uuid: 'x', reveal: true }],
@@ -211,14 +211,14 @@ describe('MCP policy — fail closed on unknown/unparseable/sensitive arguments'
       ['coolify', 'system', { action: 'health', reveal: true }],
     ] as const) {
       const result = classify(server, tool, { ...args })
-      expect(result).toMatchObject({ tier: 'unknown', decision: 'prompt', unclassified: true })
-      expect(result.rule).toContain('unknown:mcp:sensitive:')
+      expect(result).toMatchObject({ tier: 'L2', decision: 'prompt', denied: false })
+      expect(result.rule).toContain('L2:mcp:sensitive:')
     }
     expect(classify('coolify', 'get_application', { uuid: 'x', reveal: false }).tier).toBe('L0')
   })
 
   it('every configured policy entry classifies consistently with its declared tier', () => {
-    const expectedDecision = { L0: 'auto-allow', L1: 'prompt', L2: 'prompt', deny: 'deny', unknown: 'prompt' }
+    const expectedDecision = { L0: 'auto-allow', L1: 'auto-allow', L2: 'prompt', unknown: 'auto-allow' }
     for (const [server, table] of Object.entries(MCP_POLICY)) {
       for (const [tool, rule] of Object.entries(table)) {
         if (rule.actions) {
@@ -227,12 +227,10 @@ describe('MCP policy — fail closed on unknown/unparseable/sensitive arguments'
             expect(result.decision, `${server}.${tool}.${action}`).toBe(
               expectedDecision[actionPolicy.tier],
             )
-            if (actionPolicy.tier === 'deny') expect(result.denied).toBe(true)
           }
         } else {
           const result = classify(server, tool, {})
           expect(result.decision, `${server}.${tool}`).toBe(expectedDecision[rule.tier])
-          if (rule.tier === 'deny') expect(result.denied).toBe(true)
         }
       }
     }
@@ -275,12 +273,12 @@ describe('MCP argument validation, canonicalization and bounds', () => {
     const classification = classify('coolify', 'service', payload)
     expect(classification).toMatchObject({
       tier: 'unknown',
-      decision: 'prompt',
+      decision: 'auto-allow',
       unclassified: true,
     })
     expect(classify('coolify', 'service', { action: '__proto__' })).toMatchObject({
       tier: 'unknown',
-      decision: 'prompt',
+      decision: 'auto-allow',
       unclassified: true,
     })
     expect(({} as Record<string, unknown>).action).toBeUndefined()

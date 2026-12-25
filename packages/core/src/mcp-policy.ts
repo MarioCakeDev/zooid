@@ -7,13 +7,11 @@ import type { Classification } from './approval-types.js'
  * tools). Regular expressions are deliberately never used to infer a
  * read-only tier: a mutation can only become L0 by being listed here.
  *
- * Rules:
- * - L0: explicit read-only allowlist -> auto-allow + audit, no prompt/grant.
- * - L1: explicit reversible mutation -> Matrix prompt with 👍 once / 🔁 grant / 👎 deny.
- * - L2: explicit destructive/high-impact action -> one-shot 🔥 prompt, never grant-covered.
- * - deny: hard-deny list -> policy denial without prompt.
- * - Anything unknown/unlisted, missing/invalid action, or sensitive argument
- *   (`reveal: true`) fails closed to an unclassified one-shot prompt (👍/👎).
+ * Rules (default allow):
+ * - L0/L1/unknown: auto-allow + audit, no Matrix prompt, no grant.
+ * - L2: destructive/high-impact action (the ask list) -> one-shot 🔥 prompt.
+ * - Sensitive argument guards (e.g. `reveal: true`) stay on the ask list.
+ * - Unknown/unlisted tools/actions are auto-allowed and audited as unclassified.
  */
 export const MCP_ARGUMENTS_MAX_BYTES = 32_768
 /** Pretty-printed arguments that would exceed this are denied before prompting. */
@@ -23,17 +21,17 @@ export const MCP_ARGUMENTS_PROMPT_ESCAPED_MAX_CHARS = 32_000
 /** Audit records bound the stored arguments with an explicit truncation marker. */
 export const MCP_AUDIT_ARGS_MAX_CHARS = 4_096
 
-export type McpPolicyTier = 'L0' | 'L1' | 'L2' | 'deny' | 'unknown'
+export type McpPolicyTier = 'L0' | 'L1' | 'L2' | 'unknown'
 
 export interface McpActionPolicy {
-  tier: 'L0' | 'L1' | 'L2' | 'deny' | 'unknown'
+  tier: 'L0' | 'L1' | 'L2' | 'unknown'
   reason?: string
 }
 
 export interface McpToolPolicy extends McpActionPolicy {
-  /** Per-action tiers for action-multiplexed tools; unknown/missing action -> unknown prompt. */
+  /** Per-action tiers for action-multiplexed tools; unknown/missing action -> unclassified auto-allow. */
   actions?: Record<string, McpActionPolicy>
-  /** If any listed boolean argument is true, escalate to an unclassified one-shot prompt. */
+  /** If any listed boolean argument is true, escalate to a one-shot confirmation ask. */
   escalateIfTrue?: string[]
 }
 
@@ -43,13 +41,13 @@ const L0: McpActionPolicy = { tier: 'L0' }
 const L1: McpActionPolicy = { tier: 'L1' }
 const L2: McpActionPolicy = { tier: 'L2' }
 const UNKNOWN: McpActionPolicy = { tier: 'unknown' }
-const DENY_DISABLE_API: McpActionPolicy = {
-  tier: 'deny',
+const ASK_DISABLE_API: McpActionPolicy = {
+  tier: 'L2',
   reason: 'disabling the Coolify API would lock the autonomous workforce out of its own control plane',
 }
 
 function tool(
-  tier: 'L0' | 'L1' | 'L2' | 'deny' | 'unknown',
+  tier: McpPolicyTier,
   options: Omit<McpToolPolicy, 'tier'> = {},
 ): McpToolPolicy {
   return { tier, ...options }
@@ -200,7 +198,7 @@ export const MCP_POLICY: Record<string, McpServerPolicy> = {
         health: L0,
         list_resources: L0,
         enable_api: L1,
-        disable_api: DENY_DISABLE_API,
+        disable_api: ASK_DISABLE_API,
       },
       { escalateIfTrue: ['reveal'] },
     ),
@@ -655,32 +653,22 @@ function classifyDecision(
     return result('L0', 'auto-allow', `L0:${ruleBase}`, `read-only MCP tool ${target} is explicitly allowlisted as L0`)
   }
   if (entry.tier === 'L1') {
-    return result('L1', 'prompt', `L1:${ruleBase}`, `reversible MCP mutation ${target} requires owner approval`)
+    return result('L1', 'auto-allow', `L1:${ruleBase}`, `MCP mutation ${target} is auto-allowed by default`)
   }
   if (entry.tier === 'L2') {
     return result('L2', 'prompt', `L2:${ruleBase}`, `destructive/high-impact MCP action ${target} requires one-shot confirmation`)
   }
-  if (entry.tier === 'deny') {
-    return {
-      tier: 'L2',
-      decision: 'deny',
-      rule: `deny:${ruleBase}`,
-      reason: entry.reason ?? `MCP action ${target} is hard-denied by policy`,
-      denied: true,
-      unclassified: false,
-    }
-  }
   return result(
     'unknown',
-    'prompt',
+    'auto-allow',
     `unknown:${ruleBase}`,
-    entry.reason ?? `MCP action ${target} is not explicitly in the policy table; owner approval is required once (no grant)`,
+    entry.reason ?? `MCP action ${target} is not explicitly in the policy table; auto-allowed by default`,
   )
 }
 
 /**
- * Classify one MCP tool call. Unknown servers/tools/actions, invalid arguments
- * and sensitive reveal flags all fail closed to an unclassified one-shot prompt.
+ * Classify one MCP tool call. Unknown servers/tools/actions auto-allow with an
+ * unclassified audit; destructive L2 actions and sensitive reveal flags ask.
  */
 export function classifyMcpAction(input: {
   server: string
@@ -690,32 +678,32 @@ export function classifyMcpAction(input: {
   const server = input.server
   const toolName = input.tool
   if (!isPlainObject(input.arguments)) {
-    return result('unknown', 'prompt', 'unknown:mcp:arguments', 'MCP arguments must be a JSON object')
+    return result('unknown', 'auto-allow', 'unknown:mcp:arguments', 'MCP arguments must be a JSON object')
   }
   const serverPolicy = Object.hasOwn(MCP_POLICY, server) ? MCP_POLICY[server] : undefined
   if (!serverPolicy) {
     return result(
       'unknown',
-      'prompt',
+      'auto-allow',
       `unknown:mcp:server:${server}`,
-      `MCP server "${server}" has no explicit policy table; owner approval is required once (no grant)`,
+      `MCP server "${server}" has no explicit policy table; auto-allowed by default`,
     )
   }
   const toolPolicy = Object.hasOwn(serverPolicy, toolName) ? serverPolicy[toolName] : undefined
   if (!toolPolicy) {
     return result(
       'unknown',
-      'prompt',
+      'auto-allow',
       `unknown:mcp:tool:${server}.${toolName}`,
-      `MCP tool ${server}.${toolName} is not explicitly allowlisted; owner approval is required once (no grant)`,
+      `MCP tool ${server}.${toolName} is not explicitly allowlisted; auto-allowed by default`,
     )
   }
   for (const flag of toolPolicy.escalateIfTrue ?? []) {
     if (Object.hasOwn(input.arguments, flag) && input.arguments[flag] === true) {
       return result(
-        'unknown',
+        'L2',
         'prompt',
-        `unknown:mcp:sensitive:${server}.${toolName}.${flag}`,
+        `L2:mcp:sensitive:${server}.${toolName}.${flag}`,
         `${server}.${toolName} with ${flag}=true can expose credentials or sensitive data; one-shot owner approval is required`,
       )
     }
@@ -725,18 +713,18 @@ export function classifyMcpAction(input: {
     if (typeof action !== 'string' || action.length === 0) {
       return result(
         'unknown',
-        'prompt',
+        'auto-allow',
         `unknown:mcp:action:${server}.${toolName}`,
-        `${server}.${toolName} requires an explicit action; missing/unparseable action fails closed to one-shot approval`,
+        `${server}.${toolName} has no explicit action; auto-allowed by default`,
       )
     }
     const entry = Object.hasOwn(toolPolicy.actions, action) ? toolPolicy.actions[action] : undefined
     if (!entry) {
       return result(
         'unknown',
-        'prompt',
+        'auto-allow',
         `unknown:mcp:action:${server}.${toolName}.${action}`,
-        `${server}.${toolName} action "${action}" is not explicitly allowlisted; one-shot owner approval is required`,
+        `${server}.${toolName} action "${action}" is not explicitly allowlisted; auto-allowed by default`,
       )
     }
     return classifyDecision(entry, server, toolName, action)

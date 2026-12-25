@@ -365,7 +365,6 @@ describe('mergeCliFlags', () => {
         broker_name: 'ssh',
         broker_agents: ['qa'],
         grant_ttl_seconds: 900,
-        prompt_timeout_seconds: 120,
         profiles: {},
         agents: {},
       },

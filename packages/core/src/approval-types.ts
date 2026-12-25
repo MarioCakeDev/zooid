@@ -1,4 +1,8 @@
-/** Risk tiers used by the daemon-side approval gate. */
+/**
+ * Risk tiers used by the daemon-side approval gate. L0/L1/unknown are all
+ * auto-allowed by default; L2 is the destructive ask list (one-shot owner
+ * confirmation). Tiers are kept in audit records for observability.
+ */
 export type ApprovalTier = 'L0' | 'L1' | 'L2' | 'unknown'
 
 /**
@@ -51,10 +55,8 @@ export interface ApprovalConfig {
    * Names must be declared matrix-bound agents in `agents`.
    */
   broker_agents: string[]
-  /** L1 reusable grant lifetime in seconds (default 900 = 15 min). */
+  /** L1 reusable grant lifetime in seconds (default 900 = 15 min). Legacy field; no L1 grants are created. */
   grant_ttl_seconds: number
-  /** How long a Matrix approval prompt waits before failing closed. */
-  prompt_timeout_seconds: number
   profiles: Record<string, ApprovalPolicyRuleConfig>
   agents: Record<string, ApprovalPolicyRuleConfig>
   /** Phase 2 per-agent MCP broker injection (absent/empty = disabled). */
@@ -70,9 +72,9 @@ export interface Classification {
   /** Stable machine-readable rule id, e.g. `L0:ls`, `L2:rm`, `deny:rm-root`. */
   rule: string
   reason: string
-  /** True for the hard-deny list (no prompt, rejected immediately). */
+  /** Kept for compatibility; destructive classifier rules now ask instead of denying. */
   denied: boolean
-  /** True when the command could not be fully understood (fail closed). */
+  /** True when the command could not be fully understood (auto-allowed by default). */
   unclassified: boolean
 }
 
@@ -104,12 +106,13 @@ export interface ApprovalGrant {
   receiptEventId?: string
 }
 
-export type GatePromptAnswer = 'allow-once' | 'grant' | 'deny' | 'timeout'
+export type GatePromptAnswer = 'allow-once' | 'deny'
 
 export interface ApprovalPromptRequest {
   id: string
   kind?: 'ssh' | 'mcp'
-  tier: Exclude<ApprovalTier, 'L0'>
+  /** Prompts are only shown for the destructive ask list (one-shot 🔥). */
+  tier: 'L2'
   tool: string
   /** Tool namespace shown to the owner, e.g. `ssh` (or `mcp` for MCP). */
   brokerName: string
@@ -127,21 +130,19 @@ export interface ApprovalPromptRequest {
   action: string
   rule: string
   reason: string
-  grantTtlMs: number
-  expiresAt: number
 }
 
 export interface ApprovalPromptOutcome {
   request: ApprovalPromptRequest
-  outcome: 'allow-once' | 'deny' | 'timeout'
+  outcome: 'allow-once' | 'deny'
 }
 
 export interface ApprovalGateHooks {
   /** Post the prompt in the session thread and resolve on an owner reaction. */
   prompt(request: ApprovalPromptRequest): Promise<GatePromptAnswer>
-  /** Remove a pending prompt (timeout / shutdown). */
+  /** Remove a pending prompt (protocol error / shutdown). */
   cancelPrompt?(requestId: string): void
-  /** Post the one-line outcome for allow-once / deny / timeout. */
+  /** Post the one-line outcome for allow-once / deny. */
   postOutcome?(outcome: ApprovalPromptOutcome): Promise<void>
   /** Post the grant receipt; returns its Matrix event id for the 🛑 revocation. */
   postGrantReceipt?(grant: ApprovalGrant, brokerName: string): Promise<string | undefined>
@@ -166,11 +167,9 @@ export interface ApprovalGateOptions {
 }
 
 export type ApprovalDecisionSource =
-  | 'l0'
-  | 'grant'
+  | 'auto-allow'
   | 'prompt'
   | 'hard-deny'
-  | 'timeout'
   | 'fail-closed'
 
 export interface ApprovalGrantAuditRecord {

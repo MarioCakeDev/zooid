@@ -1,6 +1,12 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { ApprovalGate } from '@zooid/core'
-import { checkServiceBearer, startApprovalApi, type ApprovalApiHandle } from './approval-api.js'
+import { createServer } from 'node:http'
+import {
+  checkServiceBearer,
+  disableServerTimeouts,
+  startApprovalApi,
+  type ApprovalApiHandle,
+} from './approval-api.js'
 
 const SERVICE = 'service-credential-0123456789'
 const SESSION_FIELD = 'session_' + 'token'
@@ -46,6 +52,32 @@ async function start(gate: ReturnType<typeof fakeGate>) {
   })
   return `http://127.0.0.1:${handle.port}`
 }
+
+describe('approval API server timeouts', () => {
+  it('disables request/header/keep-alive/socket timeouts so prompts can wait indefinitely', () => {
+    const server = createServer()
+    disableServerTimeouts(server)
+    expect(server.requestTimeout).toBe(0)
+    expect(server.headersTimeout).toBe(0)
+    expect(server.keepAliveTimeout).toBe(0)
+    expect(server.timeout).toBe(0)
+  })
+
+  it('returns a slow allow decision without cutting the request off', async () => {
+    const gate = fakeGate(async (body: any) => {
+      await new Promise((r) => setTimeout(r, 120))
+      return { decision: 'allow', code: 'ALLOWED', reason: 'owner waited', tier: 'L2', request_id: body.request_id }
+    })
+    const base = await start(gate)
+    const res = await fetch(`${base}/v1/approvals/authorize`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${SERVICE}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ session_token: 's', tool: 'run-command', profile: 'coolify' }),
+    })
+    expect(res.status).toBe(200)
+    expect(await res.json()).toMatchObject({ decision: 'allow', code: 'ALLOWED' })
+  })
+})
 
 describe('approval API auth and health', () => {
   it('serves an unauthenticated minimal healthz', async () => {

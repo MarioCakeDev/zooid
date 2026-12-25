@@ -35,7 +35,6 @@ describe('approvals config', () => {
   broker_name: ssh
   broker_agents: [dev]
   grant_ttl_seconds: 900
-  prompt_timeout_seconds: 120
   profiles:
     oracle: { posture: strict }
     coolify: { posture: strict }
@@ -51,7 +50,6 @@ describe('approvals config', () => {
       broker_name: 'ssh',
       broker_agents: ['dev'],
       grant_ttl_seconds: 900,
-      prompt_timeout_seconds: 120,
       profiles: {
         oracle: { posture: 'strict' },
         coolify: { posture: 'strict' },
@@ -64,13 +62,26 @@ describe('approvals config', () => {
     })
   })
 
+  it('accepts config without prompt_timeout_seconds and ignores the legacy key', () => {
+    expect(
+      (loadZooidConfig(cfg('approvals: {}')).approvals as Record<string, unknown> | undefined)
+        ?.prompt_timeout_seconds,
+    ).toBeUndefined()
+    const legacy = loadZooidConfig(
+      cfg('approvals:\n  prompt_timeout_seconds: 120'),
+    ).approvals
+    expect(legacy).toBeDefined()
+    expect(legacy && 'prompt_timeout_seconds' in legacy).toBe(false)
+    // No default is injected: approval prompts wait indefinitely.
+    expect(Object.keys(legacy ?? {})).not.toContain('prompt_timeout_seconds')
+  })
+
   it('fills defaults for an empty approvals block', () => {
     expect(loadZooidConfig(cfg('approvals: {}')).approvals).toEqual({
       owners: [],
       broker_name: 'ssh',
       broker_agents: [],
       grant_ttl_seconds: 900,
-      prompt_timeout_seconds: 120,
       profiles: {},
       agents: {},
     })
@@ -118,7 +129,6 @@ approvals:
     ['non-http broker url', 'approvals:\n  broker_url: "ftp://x"', /broker_url: must use http/],
     ['zero ttl', 'approvals:\n  grant_ttl_seconds: 0', /grant_ttl_seconds: must be a positive integer/],
     ['float ttl', 'approvals:\n  grant_ttl_seconds: 1.5', /grant_ttl_seconds: must be a positive integer/],
-    ['string ttl', 'approvals:\n  prompt_timeout_seconds: "120"', /prompt_timeout_seconds: must be a positive integer/],
     ['bad broker name', 'approvals:\n  broker_name: "ssh broker"', /broker_name/],
     ['scalar broker_agents', 'approvals:\n  broker_agents: dev', /broker_agents: must be an array/],
     ['bad broker_agents entry', 'approvals:\n  broker_agents: [""]', /broker_agents\[0\]: must be a non-empty agent name/],

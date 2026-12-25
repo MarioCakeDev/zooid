@@ -106,11 +106,11 @@ describe('tree-sitter-bash classifier — L1 mutation', () => {
     'journalctl --cursor-file=/tmp/cursor -n 1',
     'sort -T /tmp file',
     'sort --temp /tmp file',
-  ])('prompts as L1 mutation: %j', (command) => {
+  ])('auto-allows L1 mutation by default: %j', (command) => {
     const r = c(command)
     expect(r, `${command}: ${r.rule} ${r.reason}`).toMatchObject({
       tier: 'L1',
-      decision: 'prompt',
+      decision: 'auto-allow',
       denied: false,
       unclassified: false,
     })
@@ -207,7 +207,7 @@ describe('tree-sitter-bash classifier — L2 destructive/high-risk', () => {
   })
 })
 
-describe('tree-sitter-bash classifier — hard deny', () => {
+describe('tree-sitter-bash classifier — destructive ask list (former hard deny)', () => {
   it.each([
     'rm -rf /',
     'rm -fr /',
@@ -246,11 +246,12 @@ describe('tree-sitter-bash classifier — hard deny', () => {
     'find / -exec rm -rf / {} \\;',
     'r\\m -rf /',
     '"/bin/rm" -rf /',
-  ])('auto-denies %j', (command) => {
+  ])('asks one-shot 🔥 for %j', (command) => {
     const r = c(command)
     expect(r, `${command}: ${r.rule} ${r.reason}`).toMatchObject({
-      decision: 'deny',
-      denied: true,
+      tier: 'L2',
+      decision: 'prompt',
+      denied: false,
     })
   })
 })
@@ -318,17 +319,17 @@ describe('tree-sitter-bash classifier — fail closed unknown', () => {
     'tar -tf arch.tar --rmt /tmp/probe.sh',
     'true ||',
     'cat < <> /tmp/x',
-  ])('fails closed on %j', (command) => {
+  ])('auto-allows unclassified %j with audit tier', (command) => {
     const r = c(command)
-    expect(r.decision, `${command}: ${r.rule} ${r.reason}`).toBe('prompt')
+    expect(r.decision, `${command}: ${r.rule} ${r.reason}`).toBe('auto-allow')
     expect(r.tier, `${command}: ${r.rule} ${r.reason}`).toBe('unknown')
     expect(r.unclassified).toBe(true)
     expect(r.denied).toBe(false)
   })
 
-  it('fails closed on an empty command', () => {
-    expect(c('').tier).toBe('unknown')
-    expect(c('   ').tier).toBe('unknown')
+  it('auto-allows an empty command as unknown', () => {
+    expect(c('')).toMatchObject({ tier: 'unknown', decision: 'auto-allow' })
+    expect(c('   ')).toMatchObject({ tier: 'unknown', decision: 'auto-allow' })
   })
 })
 
@@ -346,12 +347,18 @@ describe('tree-sitter-bash classifier — posture and extra allowlist', () => {
     expect(c('git diff', { posture: 'permissive' }).tier).toBe('unknown')
   })
 
-  it('still prompts git branch/tag mutations as L1 on permissive profiles', () => {
-    expect(c('git branch -D old', { posture: 'permissive' }).tier).toBe('L1')
-    expect(c('git tag v1', { posture: 'permissive' }).tier).toBe('L1')
+  it('auto-allows git branch/tag mutations as L1 on permissive profiles', () => {
+    expect(c('git branch -D old', { posture: 'permissive' })).toMatchObject({
+      tier: 'L1',
+      decision: 'auto-allow',
+    })
+    expect(c('git tag v1', { posture: 'permissive' })).toMatchObject({
+      tier: 'L1',
+      decision: 'auto-allow',
+    })
   })
 
-  it('fails closed on git commands that can run configured hooks/diff/textconv drivers', () => {
+  it('auto-allows unclassified git commands that can run configured hooks/diff/textconv drivers', () => {
     for (const command of [
       'git diff --ext-diff',
       'git log -p --ext-diff',
@@ -375,7 +382,7 @@ describe('tree-sitter-bash classifier — posture and extra allowlist', () => {
       const r = c(command, { posture: 'permissive' })
       expect(r, `${command}: ${r.rule} ${r.reason}`).toMatchObject({
         tier: 'unknown',
-        decision: 'prompt',
+        decision: 'auto-allow',
         unclassified: true,
       })
     }
